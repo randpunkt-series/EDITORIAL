@@ -6,6 +6,8 @@ Con mejoras:
   - MEJORA 3: campos nativos journal_* en metadatos de Zenodo.
   - OPTIMIZACIÓN: Caché de Streamlit, descarga diferida de PDFs y botón de refresco manual.
   - FIX: build_zenodo_metadata ahora acepta listas o strings en keywords.
+  - FIX: Sincronización del campo 'status' en el JSON al avanzar a 'todos_aprobados'
+         (tanto en auto-avance como en force-advance).
 """
 from __future__ import annotations
 
@@ -918,7 +920,7 @@ def build_zenodo_metadata(submission):
     keywords.extend(["mathematics", "peer-reviewed"])
 
     tmap = {
-        "Short Note": "article", "Scoped Expository Article": "article",
+        "Short Research Article": "article", "Scoped Expository Article": "article",
         "Original Research Article": "article", "Research Article": "article",
         "Book": "book", "Book Chapter": "section",
     }
@@ -1140,8 +1142,11 @@ def _advance_if_all_approved(articulo_id: str) -> tuple[bool, str]:
         if save_articles(df_art):
             try:
                 _sub = get_submission(articulo_id)
-                if _sub and not _sub.get("accepted_at"):
-                    _sub["accepted_at"] = datetime.now().isoformat(timespec="seconds")
+                if _sub:
+                    if not _sub.get("accepted_at"):
+                        _sub["accepted_at"] = datetime.now().isoformat(timespec="seconds")
+                    # FIX: Sincronizar el status del JSON con el CSV
+                    _sub["status"] = wf.STATE_TODOS_APROBADOS
                     save_submission_json(articulo_id, _sub)
             except Exception as _e:
                 _log_error("set accepted_at", _e)
@@ -1597,8 +1602,11 @@ def tab_articles():
                                 if res.ok and save_articles(df_full):
                                     try:
                                         _sub = get_submission(aid)
-                                        if _sub and not _sub.get("accepted_at"):
-                                            _sub["accepted_at"] = datetime.now().isoformat(timespec="seconds")
+                                        if _sub:
+                                            if not _sub.get("accepted_at"):
+                                                _sub["accepted_at"] = datetime.now().isoformat(timespec="seconds")
+                                            # FIX: Sincronizar el status del JSON con el CSV
+                                            _sub["status"] = wf.STATE_TODOS_APROBADOS
                                             save_submission_json(aid, _sub)
                                     except Exception as _e:
                                         _log_error("set accepted_at (force)", _e)
