@@ -1,28 +1,14 @@
 """
-chat36.py — Revisor económico y verificable de código/manuscritos con DeepSeek + Streamlit
+chat37.py — Revisor económico de código/manuscritos con DeepSeek + Streamlit
 
-Mejoras frente a chat35:
-- Modo "Solo historial reciente (sin reenviar archivo)" para preguntas de seguimiento cortas.
-- Resumen acumulado ultra-compacto de hallazgos previos en auditoría secuencial para no inflar el historial.
-- División segura de líneas extremadamente largas (JSON/LaTeX minificados) en audit_chunk.
-- Previsualización exacta del contexto y rangos seleccionados antes de llamar a la API.
-- Indicador visible de tarifas efectivas (con multiplicador valle/punta aplicado).
-- Caché indexada por SHA-256 sin retener bytes crudos duplicados en memoria.
-- Cierre explícito de conexiones SQLite (contextlib.closing) y base de datos unificada chat36_usage.db.
-- Filtro por archivo en el historial persistente de consumo.
-
-Instalación:
-    pip install streamlit openai tiktoken pypdf python-docx pillow pytesseract
+Versión simplificada para uso sencillo y bajo consumo de tokens:
+- Pocos botones y opciones ocultas bajo un desplegable de configuración.
+- Selección local de fragmentos relevantes (y AST local en Python) sin gastar API.
+- Historial acotado y resumen compacto en auditoría por bloques.
+- Registro persistente de consumo en SQLite (chat37_usage.db).
 
 Ejecución:
-    streamlit run chat36.py
-
-Clave:
-    .streamlit/secrets.toml:
-        DEEPSEEK_API_KEY = "tu_clave"
-
-La base de datos local chat36_usage.db se crea junto al programa. Contiene métricas
-de uso y progreso (no guarda API keys ni el contenido de los archivos).
+    streamlit run chat37.py
 """
 
 from __future__ import annotations
@@ -41,29 +27,29 @@ from pathlib import Path
 from typing import Any
 
 import streamlit as st
-from openai import OpenAI, APIError, AuthenticationError, RateLimitError
+from openai import APIError, AuthenticationError, OpenAI, RateLimitError
 
 # ---------------------------------------------------------------------------
-# Configuración
+# Configuración base
 # ---------------------------------------------------------------------------
 
 st.set_page_config(page_title="Code Reviewer Económico", page_icon="🔎", layout="wide")
 
 BASE_URL = "https://api.deepseek.com"
-DEFAULT_MODEL = "deepseek-flash"
-DB_PATH = Path(__file__).with_name("chat36_usage.db")
-DEFAULT_INPUT_BUDGET = 12000
-DEFAULT_MAX_FILE_CHARS = 500_000
+DB_PATH = Path(__file__).with_name("chat37_usage.db")
+DEFAULT_INPUT_BUDGET = 9000
 DEFAULT_OUTPUT = 1024
 DEFAULT_TEMPERATURE = 0.2
+DEFAULT_MAX_FILE_CHARS = 400_000
 CHUNK_LINES = 180
 PROMPT_MARGIN = 1.08
-MESSAGE_OVERHEAD = 12  # margen aproximado por mensaje/rol/cabecera
+MESSAGE_OVERHEAD = 10
 
 PRICES = {
     "deepseek-flash": {"input_uncached": 0.15, "input_cached": 0.003, "output": 0.60},
     "deepseek-v4-pro": {"input_uncached": 0.66, "input_cached": 0.022, "output": 1.98},
 }
+
 TEXT_EXTENSIONS = {
     ".py", ".txt", ".tex", ".bib", ".js", ".ts", ".html", ".css", ".md",
     ".json", ".yml", ".yaml", ".sql", ".cls", ".toml", ".ini", ".cfg",
@@ -71,22 +57,17 @@ TEXT_EXTENSIONS = {
 }
 SUPPORTED_EXTENSIONS = TEXT_EXTENSIONS | {".pdf", ".docx", ".png", ".jpg", ".jpeg"}
 
-SYSTEM_PROMPT = """Eres un revisor técnico riguroso y conciso.
-Trabaja solo con el contexto visible en esta petición y el historial incluido.
-No afirmes haber ejecutado código si no se ejecutó realmente.
-Separa errores demostrables, riesgos y mejoras opcionales.
-Para código: cita funciones y líneas cuando estén disponibles; explica causa,
-consecuencia y corrección mínima; conserva API y comportamiento salvo petición.
-Para matemáticas: desarrolla pasos relevantes y comprueba dimensiones, hipótesis,
-normalizaciones y casos límite. No inventes referencias.
-Si el contexto es parcial, dilo claramente y no afirmes haber auditado lo omitido.
-Sé directo: evita introducciones, relleno o repetir bloques de código sin cambios salvo que se pida.
-Responde en español salvo petición distinta.
-"""
+SYSTEM_PROMPT = (
+    "Revisor técnico conciso y riguroso. Usa solo el contexto proporcionado y el historial. "
+    "Separa errores demostrables, riesgos y mejoras. Cita funciones/líneas cuando existan, "
+    "explica causa, impacto y corrección mínima. No inventes ejecuciones ni datos omitidos. "
+    "Evita relleno y responde en español."
+)
 
 # ---------------------------------------------------------------------------
-# Persistencia SQLite con cierre explícito
+# Base de datos local (consumo y progreso de auditoría)
 # ---------------------------------------------------------------------------
+
 
 def db_connect():
     con = sqlite3.connect(DB_PATH, timeout=15)
@@ -119,17 +100,11 @@ def init_db():
                     file_sha256 TEXT PRIMARY KEY,
                     file_name TEXT NOT NULL,
                     total_lines INTEGER NOT NULL,
-                    chunk_lines INTEGER NOT NULL,
                     next_chunk INTEGER NOT NULL DEFAULT 0,
-                    reviewed_ranges TEXT NOT NULL DEFAULT '[]',
                     findings_summary TEXT NOT NULL DEFAULT '',
                     updated_utc TEXT NOT NULL
                 )
             """)
-            # Migración suave si la tabla existía sin findings_summary
-            cols = {r["name"] for r in con.execute("PRAGMA table_info(audit_progress)").fetchall()}
-            if "findings_summary" not in cols:
-                con.execute("ALTER TABLE audit_progress ADD COLUMN findings_summary TEXT NOT NULL DEFAULT ''")
 
 
 init_db()
@@ -149,11 +124,11 @@ def db_log_usage(entry: dict):
                 entry["prompt_tokens"], entry["completion_tokens"], entry["cached_tokens"],
                 entry["reasoning_tokens"], entry["estimated_cost_usd"], entry.get("file"),
                 entry.get("file_sha256"), json.dumps(entry.get("selected_ranges", [])),
-                entry.get("price_profile", "manual"),
+                entry.get("price_profile", "Valle / normal"),
             ))
 
 
-def db_usage_rows(limit: int = 5000, file_filter: str = "") -> list[dict]:
+def db_usage_rows(limit: int = 2000, file_filter: str = "") -> list[dict]:
     with db_connect() as con:
         if file_filter.strip():
             rows = con.execute(
@@ -171,14 +146,14 @@ def db_usage_totals() -> dict:
     today = datetime.now(timezone.utc).date().isoformat()
     with db_connect() as con:
         all_row = con.execute("""
-            SELECT COUNT(*) n, COALESCE(SUM(estimated_cost_usd),0) cost,
-                   COALESCE(SUM(prompt_tokens),0) pin,
-                   COALESCE(SUM(completion_tokens),0) pout
+            SELECT COUNT(*) n, COALESCE(SUM(estimated_cost_usd), 0) cost,
+                   COALESCE(SUM(prompt_tokens), 0) pin,
+                   COALESCE(SUM(completion_tokens), 0) pout
             FROM usage
         """).fetchone()
         day_row = con.execute("""
-            SELECT COUNT(*) n, COALESCE(SUM(estimated_cost_usd),0) cost
-            FROM usage WHERE substr(timestamp_utc,1,10)=?
+            SELECT COUNT(*) n, COALESCE(SUM(estimated_cost_usd), 0) cost
+            FROM usage WHERE substr(timestamp_utc, 1, 10) = ?
         """, (today,)).fetchone()
     return {"all": dict(all_row), "today": dict(day_row)}
 
@@ -186,29 +161,28 @@ def db_usage_totals() -> dict:
 def get_audit_progress(file_hash: str, file_name: str, total_lines: int) -> dict:
     with db_connect() as con:
         row = con.execute(
-            "SELECT * FROM audit_progress WHERE file_sha256=?", (file_hash,)
+            "SELECT * FROM audit_progress WHERE file_sha256 = ?", (file_hash,)
         ).fetchone()
         if row is None:
             progress = {
-                "file_sha256": file_hash, "file_name": file_name,
-                "total_lines": total_lines, "chunk_lines": CHUNK_LINES,
-                "next_chunk": 0, "reviewed_ranges": [], "findings_summary": "",
+                "file_sha256": file_hash,
+                "file_name": file_name,
+                "total_lines": total_lines,
+                "next_chunk": 0,
+                "findings_summary": "",
             }
             with con:
                 con.execute("""
                     INSERT INTO audit_progress
-                    (file_sha256,file_name,total_lines,chunk_lines,next_chunk,reviewed_ranges,findings_summary,updated_utc)
-                    VALUES (?,?,?,?,?,?,?,?)
-                """, (
-                    file_hash, file_name, total_lines, CHUNK_LINES, 0, "[]", "",
-                    datetime.now(timezone.utc).isoformat(),
-                ))
+                    (file_sha256, file_name, total_lines, next_chunk, findings_summary, updated_utc)
+                    VALUES (?, ?, ?, 0, '', ?)
+                """, (file_hash, file_name, total_lines, datetime.now(timezone.utc).isoformat()))
             return progress
         return {
-            "file_sha256": row["file_sha256"], "file_name": row["file_name"],
-            "total_lines": row["total_lines"], "chunk_lines": row["chunk_lines"],
+            "file_sha256": row["file_sha256"],
+            "file_name": row["file_name"],
+            "total_lines": row["total_lines"],
             "next_chunk": row["next_chunk"],
-            "reviewed_ranges": json.loads(row["reviewed_ranges"] or "[]"),
             "findings_summary": row["findings_summary"] or "",
         }
 
@@ -218,24 +192,28 @@ def save_audit_progress(progress: dict):
         with con:
             con.execute("""
                 UPDATE audit_progress
-                SET next_chunk=?, reviewed_ranges=?, findings_summary=?, updated_utc=?
-                WHERE file_sha256=?
+                SET next_chunk = ?, findings_summary = ?, updated_utc = ?
+                WHERE file_sha256 = ?
             """, (
-                progress["next_chunk"], json.dumps(progress["reviewed_ranges"]),
+                progress["next_chunk"],
                 progress.get("findings_summary", ""),
-                datetime.now(timezone.utc).isoformat(), progress["file_sha256"],
+                datetime.now(timezone.utc).isoformat(),
+                progress["file_sha256"],
             ))
 
 
 def reset_audit_progress(file_hash: str):
+    if not file_hash:
+        return
     with db_connect() as con:
         with con:
-            con.execute("DELETE FROM audit_progress WHERE file_sha256=?", (file_hash,))
+            con.execute("DELETE FROM audit_progress WHERE file_sha256 = ?", (file_hash,))
 
 
 # ---------------------------------------------------------------------------
-# Tokens, costes, extracción
+# Conteo de tokens, costes y extracción de archivos
 # ---------------------------------------------------------------------------
+
 
 @st.cache_resource
 def get_token_encoder():
@@ -246,31 +224,25 @@ def get_token_encoder():
         return None
 
 
-def raw_token_count(text: str) -> int:
+def estimate_tokens(text: str) -> int:
     if not text:
         return 0
     enc = get_token_encoder()
     if enc is not None:
         try:
-            return len(enc.encode(text))
+            raw_len = len(enc.encode(text))
+            return int(raw_len * PROMPT_MARGIN) + 1
         except Exception:
             pass
-    return max(1, int(len(text) / 2.5) + 1)
-
-
-def estimate_tokens(text: str) -> int:
-    """Estimación con margen calibrado para tokenizer de DeepSeek."""
-    return int(raw_token_count(text) * PROMPT_MARGIN + 1) if text else 0
+    return max(1, int(len(text) / 2.5 * PROMPT_MARGIN)) + 1
 
 
 @st.cache_data(show_spinner=False, max_entries=8)
 def precompute_line_tokens(file_hash: str, lines: tuple[str, ...]) -> list[int]:
-    """Calcula una sola vez el coste en tokens aproximado de cada línea numerada."""
-    return [estimate_tokens(f"{i+1}: {line}\n") for i, line in enumerate(lines)]
+    return [estimate_tokens(f"{i + 1}: {line}\n") for i, line in enumerate(lines)]
 
 
 def trim_to_budget(text: str, budget: int) -> str:
-    """Devuelve un prefijo cuyo conteo estimado no excede budget usando cortes directos."""
     if budget <= 0 or not text:
         return ""
     if estimate_tokens(text) <= budget:
@@ -280,9 +252,7 @@ def trim_to_budget(text: str, budget: int) -> str:
         try:
             ids = enc.encode(text)
             max_ids = max(0, int((budget - 1) / PROMPT_MARGIN))
-            if max_ids == 0:
-                return ""
-            return enc.decode(ids[:max_ids])
+            return enc.decode(ids[:max_ids]) if max_ids > 0 else ""
         except Exception:
             pass
     approx_chars = max(0, int(((budget - 1) / PROMPT_MARGIN) * 2.5))
@@ -290,18 +260,17 @@ def trim_to_budget(text: str, budget: int) -> str:
 
 
 def estimate_messages_tokens(messages: list[dict]) -> int:
-    total = 0
-    for msg in messages:
-        total += estimate_tokens(str(msg.get("content", ""))) + MESSAGE_OVERHEAD
-    return total + 8  # priming/cabecera final aproximada
+    total = sum(estimate_tokens(str(m.get("content", ""))) + MESSAGE_OVERHEAD for m in messages)
+    return total + 6
 
 
 def cost_usd(prompt: int, completion: int, cached: int,
              price_input: float, price_cached: float, price_output: float) -> float:
     cached = min(max(int(cached), 0), max(int(prompt), 0))
     uncached = max(int(prompt) - cached, 0)
-    return (uncached * price_input + cached * price_cached
-            + max(int(completion), 0) * price_output) / 1_000_000
+    return (
+        uncached * price_input + cached * price_cached + max(int(completion), 0) * price_output
+    ) / 1_000_000
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -309,13 +278,11 @@ def sha256_bytes(data: bytes) -> str:
 
 
 def normalize_whitespace(text: str) -> str:
-    """Colapsa 3 o más saltos de línea consecutivos en 2 y limpia espacios finales por línea."""
     text = re.sub(r"[ \t]+\n", "\n", text)
     return re.sub(r"\n{3,}", "\n\n", text)
 
 
 def extract_content(raw: bytes, filename: str) -> tuple[str, dict]:
-    """Extrae texto sin retener copias duplicadas de bytes crudos en st.cache_data."""
     suffix = Path(filename).suffix.lower()
     if suffix == ".pdf":
         from pypdf import PdfReader
@@ -352,15 +319,18 @@ def extract_content(raw: bytes, filename: str) -> tuple[str, dict]:
         content = normalize_whitespace(content)
 
     meta = {
-        "bytes": len(raw), "characters": len(content),
-        "estimated_tokens": estimate_tokens(content), "extension": suffix,
+        "bytes": len(raw),
+        "characters": len(content),
+        "estimated_tokens": estimate_tokens(content),
+        "extension": suffix,
     }
     return content, meta
 
 
 # ---------------------------------------------------------------------------
-# Análisis AST y selección de contexto
+# Análisis AST local (0 tokens) y selección económica de contexto
 # ---------------------------------------------------------------------------
+
 
 @dataclass
 class Symbol:
@@ -387,11 +357,9 @@ def _signature(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
 
 
 class _ASTSinglePassVisitor(ast.NodeVisitor):
-    """Recorre el AST en una sola pasada O(N) evitando walks anidados."""
     def __init__(self):
         self.symbols: list[Symbol] = []
         self.imports: set[str] = set()
-        self.complexity: int = 0
         self._call_stack: list[set[str]] = []
 
     def _visit_scoped(self, node: ast.AST, kind: str, name: str, sig: str):
@@ -400,9 +368,9 @@ class _ASTSinglePassVisitor(ast.NodeVisitor):
         calls = self._call_stack.pop()
         if self._call_stack:
             self._call_stack[-1].update(calls)
-        self.symbols.append(Symbol(
-            kind, name, node.lineno, getattr(node, "end_lineno", node.lineno), sig, calls
-        ))
+        self.symbols.append(
+            Symbol(kind, name, node.lineno, getattr(node, "end_lineno", node.lineno), sig, calls)
+        )
 
     def visit_FunctionDef(self, node: ast.FunctionDef):
         self._visit_scoped(node, "def", node.name, _signature(node))
@@ -428,19 +396,6 @@ class _ASTSinglePassVisitor(ast.NodeVisitor):
     def visit_ImportFrom(self, node: ast.ImportFrom):
         self.imports.add(node.module or "")
 
-    def _bump_complexity(self, node: ast.AST):
-        self.complexity += 1
-        self.generic_visit(node)
-
-    visit_If = _bump_complexity
-    visit_For = _bump_complexity
-    visit_AsyncFor = _bump_complexity
-    visit_While = _bump_complexity
-    visit_Try = _bump_complexity
-    visit_ExceptHandler = _bump_complexity
-    visit_With = _bump_complexity
-    visit_BoolOp = _bump_complexity
-
 
 @st.cache_data(show_spinner=False, max_entries=12)
 def python_analysis(file_hash: str, source: str) -> tuple[str, list[dict], bool]:
@@ -448,33 +403,28 @@ def python_analysis(file_hash: str, source: str) -> tuple[str, list[dict], bool]
         tree = ast.parse(source)
     except SyntaxError as exc:
         return (
-            f"## Análisis AST local\n- Error de sintaxis: línea {exc.lineno}, "
-            f"columna {exc.offset}: {exc.msg}\n- No se pudo construir el árbol AST.",
-            [], False,
+            f"AST: error de sintaxis en L{exc.lineno}: {exc.msg}",
+            [],
+            False,
         )
 
     visitor = _ASTSinglePassVisitor()
     visitor.visit(tree)
-
     symbols = sorted(visitor.symbols, key=lambda s: (s.start, s.name))
     lines = source.splitlines()
     report = [
-        "## Inventario Python local (AST; no consume API)",
-        f"- Líneas: {len(lines)} | funciones/métodos: {sum(s.kind != 'class' for s in symbols)}",
-        f"- Clases: {sum(s.kind == 'class' for s in symbols)} | imports: {len(visitor.imports)}",
-        f"- Indicador estructural simple: {visitor.complexity}",
-        "### Imports: " + (", ".join(sorted(visitor.imports)[:30]) or "(ninguno)"),
-        "### Símbolos (máximo 80)",
+        f"AST Python: {len(lines)} líneas | {sum(s.kind != 'class' for s in symbols)} funcs | "
+        f"{sum(s.kind == 'class' for s in symbols)} clases",
+        "Imports: " + (", ".join(sorted(visitor.imports)[:20]) or "ninguno"),
     ]
-    report.extend(
-        f"- {s.kind} `{s.signature}` L{s.start}-{s.end}"
-        for s in symbols[:80]
-    )
-    if len(symbols) > 80:
-        report.append(f"- ... {len(symbols)-80} símbolos adicionales omitidos")
+    report.extend(f"- {s.kind} `{s.signature}` L{s.start}-{s.end}" for s in symbols[:45])
+    if len(symbols) > 45:
+        report.append(f"- ... {len(symbols) - 45} símbolos más")
     symbol_dicts = [
-        {"kind": s.kind, "name": s.name, "start": s.start, "end": s.end,
-         "signature": s.signature, "calls": sorted(s.calls)}
+        {
+            "kind": s.kind, "name": s.name, "start": s.start, "end": s.end,
+            "signature": s.signature, "calls": sorted(s.calls),
+        }
         for s in symbols
     ]
     return "\n".join(report), symbol_dicts, True
@@ -490,95 +440,23 @@ def merge_ranges(ranges: list[tuple[int, int]], gap: int = 2) -> list[tuple[int,
     return [(a, b) for a, b in out]
 
 
-def choose_python_context(file_hash: str, source: str, question: str,
-                          budget: int) -> tuple[str, list[tuple[int, int]]]:
-    _, symbols, parsed = python_analysis(file_hash, source)
-    lines = source.splitlines()
-    if not lines:
-        return "(archivo vacío)", []
-    words = {
-        w.lower() for w in re.findall(r"[A-Za-z_][A-Za-z_0-9]{2,}", question)
-    } - {"porque", "como", "donde", "cuando", "error", "revisa", "analiza",
-         "codigo", "archivo", "funcion", "lineas", "programa", "completo"}
-    if not parsed or not symbols or not words:
-        return choose_text_context(file_hash, source, question, budget)
-
-    scored = []
-    for sym in symbols:
-        hay = (sym["name"] + " " + sym["signature"]).lower()
-        score = sum(2 for w in words if w in hay)
-        body = "\n".join(lines[sym["start"]-1:sym["end"]]).lower()
-        score += sum(1 for w in words if w in body)
-        if score:
-            scored.append((score, sym))
-    if not scored:
-        return choose_text_context(file_hash, source, question, budget)
-
-    scored.sort(key=lambda x: x[0], reverse=True)
-    chosen = [sym for _, sym in scored[:5]]
-    called = set().union(*(set(s["calls"]) for s in chosen))
-    by_name = {}
-    for sym in symbols:
-        by_name.setdefault(sym["name"], []).append(sym)
-    for name in list(called)[:12]:
-        for dep in by_name.get(name, [])[:1]:
-            if dep not in chosen:
-                chosen.append(dep)
-
-    ranges = merge_ranges([
-        (max(1, s["start"] - 1), min(len(lines), s["end"] + 1))
-        for s in chosen
-    ])
-    return render_ranges(file_hash, lines, ranges, budget)
-
-
-def choose_text_context(file_hash: str, source: str, question: str,
-                        budget: int) -> tuple[str, list[tuple[int, int]]]:
-    lines = source.splitlines()
-    if not lines:
-        return "(archivo vacío)", []
-    words = {
-        w.lower() for w in re.findall(r"[A-Za-z_][A-Za-z_0-9]{2,}", question)
-    } - {"porque", "como", "donde", "cuando", "error", "revisa", "analiza", "archivo"}
-    scored = []
-    for i, line in enumerate(lines, 1):
-        low = line.lower()
-        score = sum(1 for word in words if word in low)
-        if score:
-            scored.append((score, i))
-    if not scored:
-        ranges = [(1, min(60, len(lines)))]
-    else:
-        ranges = merge_ranges([
-            (max(1, line - 10), min(len(lines), line + 12))
-            for _, line in sorted(scored, reverse=True)[:6]
-        ])
-    return render_ranges(file_hash, lines, ranges, budget)
-
-
-def render_ranges(file_hash: str, lines: list[str], ranges: list[tuple[int, int]],
-                  budget: int) -> tuple[str, list[tuple[int, int]]]:
+def render_ranges(
+    file_hash: str, lines: list[str], ranges: list[tuple[int, int]], budget: int
+) -> tuple[str, list[tuple[int, int]]]:
     line_toks = precompute_line_tokens(file_hash, tuple(lines))
     parts, kept, used = [], [], 0
     for a, b in ranges:
-        header = f"--- LÍNEAS {a}-{b} ---"
-        est_block_toks = estimate_tokens(header) + sum(line_toks[a-1:b])
-        if used + est_block_toks <= budget:
-            block = "\n".join(f"{i}: {lines[i-1]}" for i in range(a, b+1))
-            parts.append(f"{header}\n{block}")
+        header = f"--- L{a}-{b} ---"
+        block_toks = estimate_tokens(header) + sum(line_toks[a - 1:b])
+        if used + block_toks <= budget:
+            body = "\n".join(f"{i}: {lines[i - 1]}" for i in range(a, b + 1))
+            parts.append(f"{header}\n{body}")
             kept.append((a, b))
-            used += est_block_toks
-    if not parts:
-        return render_first_lines(file_hash, lines, budget, line_toks)
-    return "\n\n".join(parts), kept
+            used += block_toks
+    if parts:
+        return "\n\n".join(parts), kept
 
-
-def render_first_lines(file_hash: str, lines: list[str], budget: int,
-                       line_toks: list[int] | None = None) -> tuple[str, list[tuple[int, int]]]:
-    if line_toks is None:
-        line_toks = precompute_line_tokens(file_hash, tuple(lines))
-    acc = 0
-    best = 0
+    acc, best = 0, 0
     for i, tok in enumerate(line_toks, 1):
         if acc + tok <= budget:
             acc += tok
@@ -586,120 +464,168 @@ def render_first_lines(file_hash: str, lines: list[str], budget: int,
         else:
             break
     if best == 0 and lines:
-        # Si la primera línea excede el presupuesto por sí sola, recorta por caracteres/tokens
         snippet = trim_to_budget(f"1: {lines[0]}", budget)
         return (snippet + " [...]" if snippet else ""), ([(1, 1)] if snippet else [])
     if best == 0:
         return "", []
-    text = "\n".join(f"{i}: {lines[i-1]}" for i in range(1, best+1))
-    return text, [(1, best)]
+    return "\n".join(f"{i}: {lines[i - 1]}" for i in range(1, best + 1)), [(1, best)]
 
 
-def audit_chunk(file_hash: str, source: str, index: int, chunk_lines: int = CHUNK_LINES,
-                max_tokens: int = 6000) -> tuple[str, tuple[int, int] | None]:
-    """Construye un bloque contiguo usando tokens pre-calculados por línea; divide líneas gigantes si es necesario."""
+def choose_python_context(
+    file_hash: str, source: str, question: str, budget: int
+) -> tuple[str, list[tuple[int, int]]]:
+    _, symbols, parsed = python_analysis(file_hash, source)
     lines = source.splitlines()
-    start = index
-    if start >= len(lines):
+    if not lines:
+        return "(archivo vacío)", []
+    stop = {
+        "porque", "como", "donde", "cuando", "error", "revisa", "analiza",
+        "codigo", "archivo", "funcion", "lineas", "programa", "completo",
+    }
+    words = {w.lower() for w in re.findall(r"[A-Za-z_][A-Za-z_0-9]{2,}", question)} - stop
+    if not parsed or not symbols or not words:
+        return choose_text_context(file_hash, source, question, budget)
+
+    scored = []
+    for sym in symbols:
+        hay = f"{sym['name']} {sym['signature']}".lower()
+        score = sum(2 for w in words if w in hay)
+        body = "\n".join(lines[sym["start"] - 1:sym["end"]]).lower()
+        score += sum(1 for w in words if w in body)
+        if score:
+            scored.append((score, sym))
+    if not scored:
+        return choose_text_context(file_hash, source, question, budget)
+
+    scored.sort(key=lambda x: x[0], reverse=True)
+    chosen = [sym for _, sym in scored[:4]]
+    called = set().union(*(set(s["calls"]) for s in chosen))
+    by_name: dict[str, list[dict]] = {}
+    for sym in symbols:
+        by_name.setdefault(sym["name"], []).append(sym)
+    for name in list(called)[:8]:
+        for dep in by_name.get(name, [])[:1]:
+            if dep not in chosen:
+                chosen.append(dep)
+
+    ranges = merge_ranges([
+        (max(1, s["start"] - 1), min(len(lines), s["end"] + 1)) for s in chosen
+    ])
+    return render_ranges(file_hash, lines, ranges, budget)
+
+
+def choose_text_context(
+    file_hash: str, source: str, question: str, budget: int
+) -> tuple[str, list[tuple[int, int]]]:
+    lines = source.splitlines()
+    if not lines:
+        return "(archivo vacío)", []
+    stop = {"porque", "como", "donde", "cuando", "error", "revisa", "analiza", "archivo"}
+    words = {w.lower() for w in re.findall(r"[A-Za-z_][A-Za-z_0-9]{2,}", question)} - stop
+    scored = []
+    for i, line in enumerate(lines, 1):
+        low = line.lower()
+        score = sum(1 for w in words if w in low)
+        if score:
+            scored.append((score, i))
+    if not scored:
+        ranges = [(1, min(50, len(lines)))]
+    else:
+        ranges = merge_ranges([
+            (max(1, line - 8), min(len(lines), line + 10))
+            for _, line in sorted(scored, reverse=True)[:5]
+        ])
+    return render_ranges(file_hash, lines, ranges, budget)
+
+
+def audit_chunk(
+    file_hash: str, source: str, start_idx: int, chunk_lines: int = CHUNK_LINES, max_tokens: int = 5000
+) -> tuple[str, tuple[int, int] | None]:
+    lines = source.splitlines()
+    if start_idx >= len(lines):
         return "", None
     line_toks = precompute_line_tokens(file_hash, tuple(lines))
-    upper = min(start + chunk_lines, len(lines))
-    header_overhead = 20
+    upper = min(start_idx + chunk_lines, len(lines))
+    header_overhead = 18
 
-    # Caso especial: una sola línea (ej. JSON/LaTeX minificado) excede todo max_tokens
-    if header_overhead + line_toks[start] > max_tokens:
+    if header_overhead + line_toks[start_idx] > max_tokens:
         avail = max(80, max_tokens - header_overhead - 12)
-        snippet = trim_to_budget(f"{start+1}: {lines[start]}", avail)
+        snippet = trim_to_budget(f"{start_idx + 1}: {lines[start_idx]}", avail)
         if not snippet:
             return "", None
-        return (
-            f"--- BLOQUE (LÍNEA {start+1} PARCIAL POR LONGITUD): LÍNEAS {start+1}-{start+1} ---\n{snippet} [...]",
-            (start+1, start+1),
-        )
+        return f"--- L{start_idx + 1} (parcial) ---\n{snippet} [...]", (start_idx + 1, start_idx + 1)
 
-    acc = header_overhead
-    best_end = start
-    for i in range(start, upper):
+    acc, best_end = header_overhead, start_idx
+    for i in range(start_idx, upper):
         if acc + line_toks[i] <= max_tokens:
             acc += line_toks[i]
             best_end = i + 1
         else:
             break
-
-    if best_end <= start:
+    if best_end <= start_idx:
         return "", None
-    body = "\n".join(f"{i+1}: {lines[i]}" for i in range(start, best_end))
-    return (f"--- BLOQUE: LÍNEAS {start+1}-{best_end} ---\n{body}",
-            (start+1, best_end))
+    body = "\n".join(f"{i + 1}: {lines[i]}" for i in range(start_idx, best_end))
+    return f"--- L{start_idx + 1}-{best_end} ---\n{body}", (start_idx + 1, best_end)
 
 
 # ---------------------------------------------------------------------------
-# Prompt, historial y resumen de auditoría
+# Mensajes compactos y llamada a DeepSeek
 # ---------------------------------------------------------------------------
 
-def summarize_finding_compact(answer: str, span: tuple[int, int], max_chars: int = 240) -> str:
-    """Extrae las primeras líneas útiles de una respuesta de auditoría para memoria ultra-compacta."""
-    clean_lines = [
+
+def summarize_finding(answer: str, span: tuple[int, int], max_chars: int = 180) -> str:
+    clean = [
         ln.strip() for ln in answer.splitlines()
         if ln.strip() and not ln.strip().startswith("```")
     ]
-    joined = " | ".join(clean_lines)[:max_chars]
-    return f"[L{span[0]}-{span[1]}] {joined}"
+    return f"[L{span[0]}-{span[1]}] " + " | ".join(clean)[:max_chars]
 
 
-def compact_history(history: list[dict], max_messages: int = 4, max_assistant_chars: int = 850) -> list[dict]:
-    """Conserva turnos recientes recortando respuestas largas del asistente para ahorrar entrada."""
-    compacted = []
+def compact_history(history: list[dict], max_messages: int = 2, max_chars: int = 550) -> list[dict]:
+    out = []
     for m in history[-max_messages:]:
         role = m.get("role")
         if role not in {"user", "assistant"}:
             continue
         content = str(m.get("content", ""))
-        if role == "assistant" and len(content) > max_assistant_chars:
-            content = content[:max_assistant_chars] + "\n[...respuesta previa truncada para ahorrar tokens]"
-        compacted.append({"role": role, "content": content})
-    return compacted
+        if role == "assistant" and len(content) > max_chars:
+            content = content[:max_chars] + " [...]"
+        out.append({"role": role, "content": content})
+    return out
 
 
-def build_messages(question: str, file_context: str, inventory: str,
-                   history: list[dict], budget: int, include_file: bool,
-                   audit_summary: str = "") -> list[dict]:
+def build_messages(
+    question: str,
+    file_context: str,
+    inventory: str,
+    history: list[dict],
+    budget: int,
+    include_file: bool,
+    audit_summary: str = "",
+) -> list[dict]:
     clean_q = normalize_whitespace(question.strip())
-    fixed = [
-        {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": clean_q},
-    ]
-    fixed_cost = estimate_messages_tokens(fixed)
-    remaining = max(0, budget - fixed_cost)
+    fixed = [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": clean_q}]
+    remaining = max(0, budget - estimate_messages_tokens(fixed))
 
-    hist = compact_history(history, max_messages=4)
-    selected_history = []
-    hist_budget = min(900, int(remaining * 0.15))
+    selected_history: list[dict] = []
+    hist_budget = min(500, int(remaining * 0.12))
     used = 0
-    for msg in reversed(hist):
+    for msg in reversed(compact_history(history)):
         n = estimate_tokens(msg["content"]) + MESSAGE_OVERHEAD
         if used + n <= hist_budget:
             selected_history.insert(0, msg)
             used += n
-
     remaining -= used
+
     context_msg = None
     if include_file and (file_context or inventory or audit_summary):
-        context_parts = []
-        if file_context:
-            context_parts.append(file_context)
-        if inventory:
-            context_parts.append(inventory)
+        parts = [p for p in (file_context, inventory) if p]
         if audit_summary:
-            context_parts.append("Resumen compacto de bloques previos auditados:\n" + audit_summary)
-        context = "\n\n".join(context_parts)
-        context_budget = max(0, remaining - 2 * MESSAGE_OVERHEAD)
-        context = trim_to_budget(
-            "Contexto del archivo (puede ser parcial; respeta rangos):\n\n" + context,
-            context_budget,
-        )
-        if context:
-            context_msg = {"role": "user", "content": context}
+            parts.append("Resumen previo:\n" + audit_summary)
+        ctx_budget = max(0, remaining - MESSAGE_OVERHEAD)
+        ctx = trim_to_budget("\n\n".join(parts), ctx_budget)
+        if ctx:
+            context_msg = {"role": "user", "content": ctx}
 
     messages = [{"role": "system", "content": SYSTEM_PROMPT}]
     if context_msg:
@@ -709,17 +635,17 @@ def build_messages(question: str, file_context: str, inventory: str,
 
     while estimate_messages_tokens(messages) > budget and context_msg:
         excess = estimate_messages_tokens(messages) - budget
-        current = context_msg["content"]
-        target = max(0, estimate_tokens(current) - excess - 10)
-        trimmed = trim_to_budget(current, target)
-        if trimmed == current or not trimmed:
+        target = max(0, estimate_tokens(context_msg["content"]) - excess - 8)
+        trimmed = trim_to_budget(context_msg["content"], target)
+        if trimmed == context_msg["content"] or not trimmed:
             messages.remove(context_msg)
             context_msg = None
         else:
             context_msg["content"] = trimmed
+
     while estimate_messages_tokens(messages) > budget and selected_history:
-        removed = selected_history.pop(0)
-        messages.remove(removed)
+        messages.remove(selected_history.pop(0))
+
     return messages
 
 
@@ -745,17 +671,29 @@ def extract_usage(response: Any) -> dict:
     if reasoning is None:
         reasoning = safe_get(usage, "reasoning_tokens", default=0)
     return {
-        "prompt_tokens": prompt, "completion_tokens": completion,
-        "cached_tokens": int(cached or 0), "reasoning_tokens": int(reasoning or 0),
+        "prompt_tokens": prompt,
+        "completion_tokens": completion,
+        "cached_tokens": int(cached or 0),
+        "reasoning_tokens": int(reasoning or 0),
     }
 
 
-def call_deepseek(client: OpenAI, model: str, messages: list[dict],
-                  max_output: int, temperature: float, thinking: bool,
-                  reasoning_effort: str, timeout: int):
-    args = {
-        "model": model, "messages": messages, "stream": False,
-        "max_tokens": max_output, "timeout": timeout,
+def call_deepseek(
+    client: OpenAI,
+    model: str,
+    messages: list[dict],
+    max_output: int,
+    temperature: float,
+    thinking: bool,
+    reasoning_effort: str,
+    timeout: int,
+):
+    args: dict[str, Any] = {
+        "model": model,
+        "messages": messages,
+        "stream": False,
+        "max_tokens": max_output,
+        "timeout": timeout,
         "extra_body": {"thinking": {"type": "enabled" if thinking else "disabled"}},
     }
     if thinking:
@@ -766,131 +704,67 @@ def call_deepseek(client: OpenAI, model: str, messages: list[dict],
 
 
 # ---------------------------------------------------------------------------
-# Estado Streamlit
+# Estado inicial
 # ---------------------------------------------------------------------------
+
 
 def init_state():
     defaults = {
-        "messages": [], "file_text": "", "file_name": "", "file_hash": "",
-        "file_metadata": {}, "last_response": "", "selected_ranges": [],
+        "messages": [],
+        "file_text": "",
+        "file_name": "",
+        "file_hash": "",
+        "file_meta": {},
+        "last_answer": "",
+        "last_usage_msg": "",
     }
-    for key, val in defaults.items():
-        if key not in st.session_state:
-            st.session_state[key] = val
+    for k, v in defaults.items():
+        if k not in st.session_state:
+            st.session_state[k] = v
 
 
 init_state()
 
-st.title("🔎 Code Reviewer — económico y verificable")
-st.caption(
-    "Análisis local sin API, selección AST, auditoría global por bloques y "
-    "control persistente de costes. La API solo se consulta al pulsar Enviar."
-)
-
 # ---------------------------------------------------------------------------
-# Barra lateral
+# Interfaz principal (mínima y directa)
 # ---------------------------------------------------------------------------
 
-with st.sidebar:
-    st.header("Configuración API")
-    secret = ""
-    try:
-        secret = st.secrets.get("DEEPSEEK_API_KEY", "")
-    except Exception:
-        pass
-    api_key = secret or st.text_input("DeepSeek API Key", type="password", key="deepseek_key")
-    if secret:
-        st.success("Clave cargada desde secrets.toml")
-    st.caption("La clave no se guarda en SQLite ni en el historial.")
+st.title("🔎 Code Reviewer Económico")
+st.caption("Consulta bajo demanda, selección local sin coste y control de consumo.")
 
-    model = st.selectbox(
-        "Modelo", list(PRICES), index=0,
-        help="Flash es el predeterminado económico. Verifica que el identificador siga habilitado en tu cuenta.",
-    )
-    thinking = st.toggle("Activar razonamiento (mayor coste)", value=False)
-    reasoning_effort = st.selectbox(
-        "Esfuerzo", ["low", "high", "max"], disabled=not thinking
-    )
-    temperature = st.slider(
-        "Temperatura", 0.0, 1.0, DEFAULT_TEMPERATURE, 0.1, disabled=thinking
-    )
+secret_key = ""
+try:
+    secret_key = st.secrets.get("DEEPSEEK_API_KEY", "")
+except Exception:
+    pass
 
-    st.divider()
-    st.subheader("Presupuesto")
-    input_budget = st.number_input(
-        "Tokens estimados máximos de entrada", 1000, 100000,
-        DEFAULT_INPUT_BUDGET, 1000,
-    )
-    output_preset = st.selectbox(
-        "Perfil de salida",
-        ["Breve (1024)", "Normal (2048)", "Detallado (4096)", "Código completo (8192)", "Personalizado"],
-        index=0,
-    )
-    if output_preset == "Personalizado":
-        max_output = st.number_input("Tokens máximos de salida", 256, 16000, DEFAULT_OUTPUT, 256)
-    else:
-        max_output = {
-            "Breve (1024)": 1024, "Normal (2048)": 2048,
-            "Detallado (4096)": 4096, "Código completo (8192)": 8192,
-        }[output_preset]
-    max_file_chars = st.number_input(
-        "Máximo de caracteres extraídos", 10000, 2_000_000, DEFAULT_MAX_FILE_CHARS, 10000
-    )
-    timeout = st.number_input("Timeout (segundos)", 15, 300, 120, 15)
+with st.expander("Configuración y límites", expanded=not bool(secret_key)):
+    api_key = secret_key or st.text_input("DeepSeek API Key", type="password")
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        model = st.selectbox("Modelo", list(PRICES), index=0)
+        thinking = st.toggle("Razonamiento (más coste)", value=False)
+        reasoning_effort = st.selectbox("Esfuerzo", ["low", "high", "max"], disabled=not thinking)
+    with c2:
+        input_budget = st.number_input("Máx. tokens entrada", 1000, 100000, DEFAULT_INPUT_BUDGET, 1000)
+        max_output = st.number_input("Máx. tokens salida", 256, 8192, DEFAULT_OUTPUT, 256)
+        temperature = st.slider("Temperatura", 0.0, 1.0, DEFAULT_TEMPERATURE, 0.1, disabled=thinking)
+    with c3:
+        price_profile = st.selectbox("Tarifa", ["Valle / normal", "Punta (x2)"])
+        mult = 2.0 if price_profile == "Punta (x2)" else 1.0
+        per_call_cap = st.number_input("Tope llamada (USD)", 0.0, 100.0, 0.05, 0.01, format="%.4f")
+        daily_cap = st.number_input("Tope diario (USD)", 0.0, 1000.0, 1.00, 0.05, format="%.4f")
 
-    st.divider()
-    st.subheader("Tarifas (USD por millón de tokens)")
-    defaults = PRICES[model]
-    base_input = st.number_input(
-        "Entrada sin caché", min_value=0.0, value=float(defaults["input_uncached"]),
-        step=0.01, format="%.4f", key=f"pin_{model}",
-    )
-    base_cached = st.number_input(
-        "Entrada con caché", min_value=0.0, value=float(defaults["input_cached"]),
-        step=0.001, format="%.4f", key=f"pcache_{model}",
-    )
-    base_output = st.number_input(
-        "Salida", min_value=0.0, value=float(defaults["output"]),
-        step=0.01, format="%.4f", key=f"pout_{model}",
-    )
-    price_profile = st.radio("Perfil de tarifa", ["Manual / valle", "Punta (x2)"], horizontal=True)
-    multiplier = 2.0 if price_profile == "Punta (x2)" else 1.0
-    price_input = base_input * multiplier
-    price_cached = base_cached * multiplier
-    price_output = base_output * multiplier
-    st.caption(
-        f"Tarifa efectiva ({price_profile}): in ${price_input:.4f} · "
-        f"caché ${price_cached:.4f} · out ${price_output:.4f} / 1M tok"
-    )
+    max_file_chars = DEFAULT_MAX_FILE_CHARS
+    timeout = 120
 
-    per_call_cap = st.number_input(
-        "Tope preventivo por llamada USD (0 = sin límite)",
-        0.0, 100.0, 0.05, 0.01, format="%.4f",
-    )
-    daily_cap = st.number_input(
-        "Tope diario persistente USD (0 = sin límite)",
-        0.0, 1000.0, 1.00, 0.05, format="%.4f",
-    )
-    lifetime_cap = st.number_input(
-        "Tope acumulado persistente USD (0 = sin límite)",
-        0.0, 10000.0, 10.00, 0.10, format="%.4f",
-    )
-    if st.button("Limpiar conversación (no borra costes)", use_container_width=True):
-        st.session_state.messages = []
-        st.session_state.last_response = ""
-        st.rerun()
-    if st.button("Reiniciar progreso de auditoría de este archivo", use_container_width=True):
-        if st.session_state.file_hash:
-            reset_audit_progress(st.session_state.file_hash)
-            st.success("Progreso reiniciado para este hash.")
-            st.rerun()
-
-# ---------------------------------------------------------------------------
-# Carga de archivo
-# ---------------------------------------------------------------------------
+p_info = PRICES[model]
+price_input = p_info["input_uncached"] * mult
+price_cached = p_info["input_cached"] * mult
+price_output = p_info["output"] * mult
 
 uploaded = st.file_uploader(
-    "Sube código, manuscrito o documento",
+    "Archivo (opcional)",
     type=sorted(x.lstrip(".") for x in SUPPORTED_EXTENSIONS),
 )
 if uploaded is not None:
@@ -898,362 +772,230 @@ if uploaded is not None:
         raw = uploaded.getvalue()
         digest = sha256_bytes(raw)
         if digest != st.session_state.file_hash or uploaded.name != st.session_state.file_name:
-            with st.spinner("Extrayendo texto y calculando estructura local..."):
-                content, meta = extract_content(raw, uploaded.name)
-                original_chars = len(content)
-                if original_chars > int(max_file_chars):
-                    content = content[:int(max_file_chars)]
-                    meta["truncated"] = True
-                else:
-                    meta["truncated"] = False
-                meta["original_characters"] = original_chars
-                meta["sha256"] = digest
-                st.session_state.file_text = content
-                st.session_state.file_name = uploaded.name
-                st.session_state.file_hash = digest
-                st.session_state.file_metadata = meta
-                st.session_state.messages = []
-                st.session_state.selected_ranges = []
-        st.success(
-            f"{st.session_state.file_name} · "
-            f"{st.session_state.file_metadata.get('characters', len(st.session_state.file_text)):,} caracteres extraídos"
+            content, meta = extract_content(raw, uploaded.name)
+            if len(content) > max_file_chars:
+                content = content[:max_file_chars]
+                meta["truncated"] = True
+            else:
+                meta["truncated"] = False
+            st.session_state.file_text = content
+            st.session_state.file_name = uploaded.name
+            st.session_state.file_hash = digest
+            st.session_state.file_meta = meta
+            st.session_state.messages = []
+        lines_n = len(st.session_state.file_text.splitlines())
+        st.caption(
+            f"Archivo: **{st.session_state.file_name}** · {lines_n} líneas · "
+            f"~{estimate_tokens(st.session_state.file_text):,} tokens"
+            + (" *(truncado)*" if st.session_state.file_meta.get("truncated") else "")
         )
-        if st.session_state.file_metadata.get("truncated"):
-            st.warning("Archivo truncado por el límite de caracteres. Las partes omitidas no se han revisado.")
-        if uploaded.name.lower().endswith(".pdf"):
-            st.caption("PDF escaneados pueden requerir OCR externo; la extracción estándar no reconoce imágenes.")
     except Exception as exc:
-        st.error(f"No se pudo leer el archivo: {exc}")
+        st.error(f"Error al leer archivo: {exc}")
 
 file_text = st.session_state.file_text
 file_hash = st.session_state.file_hash
 is_python = st.session_state.file_name.lower().endswith(".py")
 
-if file_text and is_python:
-    with st.expander("Inventario Python local (sin coste API)", expanded=False):
-        report, symbols, parsed = python_analysis(file_hash, file_text)
-        st.markdown(report)
-        if not parsed:
-            st.warning("AST no pudo analizar el archivo por un error de sintaxis.")
-
-if file_text:
-    with st.expander("Detalles del archivo", expanded=False):
-        st.json(st.session_state.file_metadata)
-        st.caption(f"SHA-256: {file_hash}")
-
-# ---------------------------------------------------------------------------
-# Consulta, selección y previsualización de contexto
-# ---------------------------------------------------------------------------
-
-st.subheader("Consulta")
 question = st.text_area(
-    "¿Qué quieres revisar?",
-    height=110,
-    placeholder="Ej.: Busca errores de lógica y coste; explica cada hallazgo y su corrección.",
+    "Pregunta o instrucción",
+    height=95,
+    placeholder="Ej.: Revisa errores, seguridad o rendimiento en este código...",
 )
 
-c_opt1, c_opt2, c_opt3 = st.columns(3)
-with c_opt1:
-    include_context = st.checkbox("Incluir contexto del archivo", value=True)
-with c_opt2:
-    audit_mode = st.checkbox(
-        "Auditoría global secuencial",
-        value=False,
-        disabled=not include_context,
-        help="Revisa todo el archivo bloque a bloque con progreso en SQLite.",
+o1, o2, o3 = st.columns(3)
+with o1:
+    include_file = st.checkbox("Incluir archivo", value=bool(file_text), disabled=not bool(file_text))
+with o2:
+    mode = st.selectbox(
+        "Modo de lectura",
+        ["Relevante (ahorra tokens)", "Por bloques", "Rango exacto"],
+        disabled=not (include_file and bool(file_text)),
     )
-with c_opt3:
-    manual_range = st.checkbox(
-        "Elegir rango exacto de líneas",
-        value=False,
-        disabled=not include_context or audit_mode,
-    )
-
-range_start, range_end = 1, 1
-if manual_range and include_context and not audit_mode and file_text:
-    total = len(file_text.splitlines())
-    c1, c2 = st.columns(2)
-    with c1:
-        range_start = st.number_input("Desde línea", 1, total, 1, 1)
-    with c2:
-        range_end = st.number_input("Hasta línea", 1, total, min(total, CHUNK_LINES), 1)
+with o3:
+    if mode == "Rango exacto" and file_text:
+        total_l = max(1, len(file_text.splitlines()))
+        r_start = st.number_input("Desde línea", 1, total_l, 1, 1)
+        r_end = st.number_input("Hasta línea", 1, total_l, min(total_l, CHUNK_LINES), 1)
+    else:
+        r_start, r_end = 1, 1
 
 progress = None
-if audit_mode and include_context and file_text:
-    total_lines = len(file_text.splitlines())
-    progress = get_audit_progress(file_hash, st.session_state.file_name, total_lines)
-    reviewed_count = len(progress["reviewed_ranges"])
-    lines_done = progress["next_chunk"]
-    pct = min(1.0, lines_done / max(total_lines, 1))
-    st.progress(pct)
-    st.caption(
-        f"Líneas auditadas: {lines_done}/{total_lines} ({pct*100:.0f}%) · "
-        f"Bloques completados: {reviewed_count}"
-    )
-    if lines_done >= total_lines:
-        st.success("Auditoría secuencial: todas las líneas han sido enviadas al modelo.")
-    else:
-        a = lines_done + 1
-        b = min(total_lines, a + CHUNK_LINES - 1)
-        st.info(f"El siguiente envío cubrirá hasta líneas {a}–{b} (ajustado al presupuesto de tokens).")
+if include_file and file_text and mode == "Por bloques":
+    total_l = len(file_text.splitlines())
+    progress = get_audit_progress(file_hash, st.session_state.file_name, total_l)
+    pct = min(1.0, progress["next_chunk"] / max(total_l, 1))
+    st.progress(pct, text=f"Progreso por bloques: {progress['next_chunk']}/{total_l} líneas")
+    if st.button("Reiniciar progreso de bloques"):
+        reset_audit_progress(file_hash)
+        st.rerun()
 
+b1, b2 = st.columns([2, 1])
+with b1:
+    send_clicked = st.button("Enviar", type="primary", use_container_width=True)
+with b2:
+    clear_clicked = st.button("Limpiar chat", use_container_width=True)
 
-def prepare_context_and_messages(q_raw: str) -> tuple[list[dict], list[tuple[int, int]], str, str, dict | None]:
-    selected_ranges: list[tuple[int, int]] = []
-    file_context = ""
-    inventory = ""
-    audit_summary = ""
-    local_progress = None
-    effective_q = q_raw.strip()
+if clear_clicked:
+    st.session_state.messages = []
+    st.session_state.last_answer = ""
+    st.session_state.last_usage_msg = ""
+    st.rerun()
 
-    if include_context and file_text:
-        if audit_mode:
-            total_lines = len(file_text.splitlines())
-            local_progress = get_audit_progress(file_hash, st.session_state.file_name, total_lines)
-            chunk, span = audit_chunk(
-                file_hash, file_text, local_progress["next_chunk"], CHUNK_LINES,
-                max_tokens=max(300, int(input_budget * 0.55)),
-            )
-            if span is not None:
-                file_context = chunk
-                selected_ranges = [span]
-            if is_python and local_progress["next_chunk"] == 0:
-                report, _, _ = python_analysis(file_hash, file_text)
-                inventory = "\n".join(report.splitlines()[:18])
-            audit_summary = local_progress.get("findings_summary", "")
-            if not effective_q:
-                effective_q = "Audita exhaustivamente este bloque. Identifica errores demostrables, riesgos y mejoras. No supongas que has visto el resto del archivo."
-            else:
-                effective_q += "\n\nAplica esta instrucción al bloque indicado; no afirmes haber revisado el archivo completo."
-        elif manual_range and range_end >= range_start:
-            lines = file_text.splitlines()
-            a, b = int(range_start), int(range_end)
-            file_context = "\n".join(f"{i}: {lines[i-1]}" for i in range(a, b+1))
-            file_context = f"--- LÍNEAS {a}-{b} ---\n{file_context}"
-            selected_ranges = [(a, b)]
-        elif is_python:
-            inventory, _, _ = python_analysis(file_hash, file_text)
-            file_context, selected_ranges = choose_python_context(
-                file_hash, file_text, effective_q, max(300, int(input_budget * 0.62))
-            )
-        else:
-            file_context, selected_ranges = choose_text_context(
-                file_hash, file_text, effective_q, max(300, int(input_budget * 0.62))
-            )
-
-    if not effective_q:
-        effective_q = "Analiza el contexto adjunto y presenta hallazgos concretos."
-
-    # En auditoría secuencial ya inyectamos el resumen compacto acumulado; basta 1 turno reciente
-    hist_slice = st.session_state.messages[-2:] if (audit_mode and include_context) else st.session_state.messages
-    msgs = build_messages(
-        effective_q, file_context, inventory,
-        hist_slice, int(input_budget), include_context,
-        audit_summary=audit_summary,
-    )
-    return msgs, selected_ranges, file_context, effective_q, local_progress
-
-
-# Vista previa previa al gasto
-if file_text and include_context:
-    with st.expander("Previsualizar contexto exacto a enviar (0 tokens API)", expanded=False):
-        prev_msgs, prev_ranges, prev_ctx, _, _ = prepare_context_and_messages(question)
-        prev_tokens = estimate_messages_tokens(prev_msgs)
-        st.caption(
-            f"Entrada estimada total: {prev_tokens:,} tokens · "
-            f"Rangos: {', '.join(f'{a}-{b}' for a, b in prev_ranges) if prev_ranges else '(ninguno)'}"
-        )
-        if prev_ctx:
-            st.code(prev_ctx[:6000] + ("\n... [vista previa truncada]" if len(prev_ctx) > 6000 else ""), language="python" if is_python else None)
-        else:
-            st.info("No hay fragmento activo para este estado o rango.")
-
-col_a, col_b = st.columns(2)
-with col_a:
-    send = st.button("Enviar a DeepSeek", type="primary", use_container_width=True)
-with col_b:
-    local_button = st.button("Solo análisis local", use_container_width=True)
-
-if local_button:
-    if is_python and file_text:
-        local_report, _, _ = python_analysis(file_hash, file_text)
-        st.markdown(local_report)
-    else:
-        st.info("El análisis AST solo está disponible para archivos Python cargados.")
-
-if send:
+if send_clicked:
     if not api_key:
-        st.error("Introduce tu API key de DeepSeek.")
-    elif not question.strip() and not (audit_mode and include_context):
+        st.error("Falta la clave de DeepSeek en Configuración y límites o en secrets.toml.")
+    elif not question.strip() and not (include_file and file_text and mode == "Por bloques"):
         st.warning("Escribe una pregunta.")
-    elif not file_text and not question.strip():
-        st.warning("Carga un archivo o escribe una pregunta.")
-    elif manual_range and include_context and not audit_mode and range_end < range_start:
-        st.error("El rango final debe ser mayor o igual que el inicial.")
+    elif mode == "Rango exacto" and r_end < r_start:
+        st.error("La línea final debe ser mayor o igual que la inicial.")
     else:
-        messages, selected_ranges, file_context, effective_question, progress = prepare_context_and_messages(question)
-        if audit_mode and include_context and file_text and not selected_ranges:
-            st.error("No se pudo construir un bloque válido dentro del presupuesto actual. Aumenta el límite de entrada.")
-            st.stop()
+        selected_ranges: list[tuple[int, int]] = []
+        file_context = ""
+        inventory = ""
+        audit_summary = ""
+        effective_q = question.strip()
 
-        estimated_input = estimate_messages_tokens(messages)
-        projected = cost_usd(
-            estimated_input, int(max_output), 0,
-            price_input, price_cached, price_output,
-        )
-        totals = db_usage_totals()
-        spent_today = float(totals["today"]["cost"])
-        spent_lifetime = float(totals["all"]["cost"])
-
-        if estimated_input > int(input_budget):
-            st.error(
-                f"Bloqueado: prompt estimado {estimated_input:,} tokens supera "
-                f"el límite {int(input_budget):,}. Reduce contexto o aumenta el presupuesto."
-            )
-        elif per_call_cap > 0 and projected > per_call_cap:
-            st.error(
-                f"Bloqueado por tope por llamada: máximo estimado ${projected:.6f}, "
-                f"límite ${per_call_cap:.6f}."
-            )
-        elif daily_cap > 0 and spent_today + projected > daily_cap:
-            st.error(
-                f"Bloqueado por tope diario: gasto UTC actual ${spent_today:.6f} + "
-                f"${projected:.6f} proyectados > ${daily_cap:.6f}."
-            )
-        elif lifetime_cap > 0 and spent_lifetime + projected > lifetime_cap:
-            st.error(
-                f"Bloqueado por tope acumulado: ${spent_lifetime:.6f} + "
-                f"${projected:.6f} proyectados > ${lifetime_cap:.6f}."
-            )
-        else:
-            st.info(
-                f"Entrada estimada: {estimated_input:,} · salida máxima: {int(max_output):,} · "
-                f"coste preventivo máximo: ${projected:.6f} USD · "
-                f"{model} · thinking {'ON' if thinking else 'OFF'}"
-            )
-            try:
-                client = OpenAI(
-                    api_key=api_key, base_url=BASE_URL,
-                    max_retries=0, timeout=int(timeout),
+        if include_file and file_text:
+            if mode == "Por bloques":
+                total_l = len(file_text.splitlines())
+                progress = get_audit_progress(file_hash, st.session_state.file_name, total_l)
+                chunk, span = audit_chunk(
+                    file_hash, file_text, progress["next_chunk"],
+                    CHUNK_LINES, max_tokens=max(300, int(input_budget * 0.55)),
                 )
-                with st.spinner("Consultando DeepSeek..."):
-                    response = call_deepseek(
+                if span is not None:
+                    file_context = chunk
+                    selected_ranges = [span]
+                if is_python and progress["next_chunk"] == 0:
+                    inv, _, _ = python_analysis(file_hash, file_text)
+                    inventory = "\n".join(inv.splitlines()[:12])
+                audit_summary = progress.get("findings_summary", "")
+                if not effective_q:
+                    effective_q = "Audita este bloque: errores demostrables, riesgos y mejoras."
+            elif mode == "Rango exacto":
+                lines = file_text.splitlines()
+                a, b = int(r_start), int(r_end)
+                body = "\n".join(f"{i}: {lines[i - 1]}" for i in range(a, b + 1))
+                file_context = f"--- L{a}-{b} ---\n{body}"
+                selected_ranges = [(a, b)]
+            elif is_python:
+                inv, _, _ = python_analysis(file_hash, file_text)
+                inventory = "\n".join(inv.splitlines()[:14])
+                file_context, selected_ranges = choose_python_context(
+                    file_hash, file_text, effective_q, max(300, int(input_budget * 0.60))
+                )
+            else:
+                file_context, selected_ranges = choose_text_context(
+                    file_hash, file_text, effective_q, max(300, int(input_budget * 0.60))
+                )
+
+        if not effective_q:
+            effective_q = "Revisa el contexto enviado y da hallazgos concretos."
+
+        hist_slice = st.session_state.messages[-2:] if mode == "Por bloques" else st.session_state.messages[-4:]
+        messages = build_messages(
+            effective_q, file_context, inventory, hist_slice,
+            int(input_budget), bool(include_file and file_text), audit_summary=audit_summary,
+        )
+
+        est_in = estimate_messages_tokens(messages)
+        projected = cost_usd(est_in, int(max_output), 0, price_input, price_cached, price_output)
+        totals = db_usage_totals()
+
+        if est_in > int(input_budget):
+            st.error(f"Supera el límite de entrada estimado ({est_in:,} > {int(input_budget):,}).")
+        elif per_call_cap > 0 and projected > per_call_cap:
+            st.error(f"Supera el tope por llamada (${projected:.6f} > ${per_call_cap:.6f}).")
+        elif daily_cap > 0 and float(totals["today"]["cost"]) + projected > daily_cap:
+            st.error(f"Supera el tope diario (${float(totals['today']['cost']) + projected:.6f} > ${daily_cap:.6f}).")
+        else:
+            try:
+                client = OpenAI(api_key=api_key, base_url=BASE_URL, max_retries=0, timeout=timeout)
+                with st.spinner("Consultando..."):
+                    resp = call_deepseek(
                         client, model, messages, int(max_output), float(temperature),
-                        bool(thinking), reasoning_effort, int(timeout),
+                        bool(thinking), reasoning_effort, timeout,
                     )
-                answer = response.choices[0].message.content or ""
-                reasoning = safe_get(response.choices[0].message, "reasoning_content", default="") or ""
-                usage = extract_usage(response)
+                answer = resp.choices[0].message.content or ""
+                usage = extract_usage(resp)
                 actual_cost = cost_usd(
                     usage["prompt_tokens"], usage["completion_tokens"], usage["cached_tokens"],
                     price_input, price_cached, price_output,
                 )
-                entry = {
+                db_log_usage({
                     "timestamp_utc": datetime.now(timezone.utc).isoformat(),
-                    "model": model, "thinking": bool(thinking),
-                    **usage, "estimated_cost_usd": actual_cost,
+                    "model": model,
+                    "thinking": bool(thinking),
+                    **usage,
+                    "estimated_cost_usd": actual_cost,
                     "file": st.session_state.file_name,
                     "file_sha256": file_hash,
                     "selected_ranges": selected_ranges,
                     "price_profile": price_profile,
-                }
-                db_log_usage(entry)
+                })
                 st.session_state.messages.extend([
-                    {"role": "user", "content": effective_question},
+                    {"role": "user", "content": effective_q},
                     {"role": "assistant", "content": answer},
                 ])
-                st.session_state.last_response = answer
-                st.session_state.selected_ranges = selected_ranges
+                st.session_state.last_answer = answer
+                st.session_state.last_usage_msg = (
+                    f"Esta llamada: **${actual_cost:.6f} USD** · "
+                    f"Entrada: {usage['prompt_tokens']:,} (caché: {usage['cached_tokens']:,}) · "
+                    f"Salida: {usage['completion_tokens']:,}"
+                )
 
-                if audit_mode and include_context and progress is not None and selected_ranges:
+                if include_file and file_text and mode == "Por bloques" and progress and selected_ranges:
                     span = selected_ranges[0]
-                    progress["reviewed_ranges"].append(list(span))
                     progress["next_chunk"] = span[1]
-                    note = summarize_finding_compact(answer, span)
-                    prev_sum = progress.get("findings_summary", "")
-                    combined = (prev_sum + "\n" + note).strip()
-                    # Limita el resumen acumulado a ~1500 caracteres recientes
-                    progress["findings_summary"] = combined[-1500:]
+                    note = summarize_finding(answer, span)
+                    combined = (progress.get("findings_summary", "") + "\n" + note).strip()
+                    progress["findings_summary"] = combined[-900:]
                     save_audit_progress(progress)
 
-                st.markdown("### Respuesta")
-                st.markdown(answer)
-                if reasoning:
-                    with st.expander("Razonamiento reportado por el endpoint"):
-                        st.text(reasoning[:12000])
-                st.success(
-                    f"Tokens API: {usage['prompt_tokens']:,} entrada · "
-                    f"{usage['completion_tokens']:,} salida · "
-                    f"{usage['cached_tokens']:,} entrada en caché · "
-                    f"{usage['reasoning_tokens']:,} razonamiento reportado"
-                )
-                st.metric("Coste estimado de esta llamada", f"${actual_cost:.6f} USD")
-                if selected_ranges:
-                    st.caption("Rangos enviados: " + ", ".join(f"{a}-{b}" for a,b in selected_ranges))
-                if audit_mode and include_context:
-                    st.warning(
-                        "Este envío cubre solo el bloque indicado. Pulsa Enviar de nuevo "
-                        "para continuar; la cobertura y el resumen compacto se registran por hash."
-                    )
             except AuthenticationError:
-                st.error("La API key no es válida o no tiene permisos.")
+                st.error("API key no válida.")
             except RateLimitError as exc:
-                st.error(f"Límite de la API alcanzado: {exc}")
+                st.error(f"Límite de tasa alcanzado: {exc}")
             except APIError as exc:
                 st.error(f"Error de API: {exc}")
             except Exception as exc:
                 st.error(f"Error inesperado: {exc}")
 
-# ---------------------------------------------------------------------------
-# Historial, costes persistentes y exportación
-# ---------------------------------------------------------------------------
+if st.session_state.last_answer:
+    st.markdown("### Respuesta")
+    st.markdown(st.session_state.last_answer)
+    if st.session_state.last_usage_msg:
+        st.caption(st.session_state.last_usage_msg)
 
-if st.session_state.messages:
-    with st.expander("Historial de esta conversación", expanded=False):
-        for item in st.session_state.messages[-12:]:
-            st.markdown("**Tú:**" if item["role"] == "user" else "**Asistente:**")
-            st.markdown(item["content"])
+if len(st.session_state.messages) > 2:
+    with st.expander("Conversación reciente", expanded=False):
+        for m in st.session_state.messages[-6:]:
+            st.markdown(f"**{'Tú' if m['role'] == 'user' else 'Asistente'}:** {m['content']}")
+
+# ---------------------------------------------------------------------------
+# Consumo persistente
+# ---------------------------------------------------------------------------
 
 st.divider()
-st.subheader("Control persistente de consumo")
+st.subheader("Consumo")
 totals = db_usage_totals()
-all_stats, day_stats = totals["all"], totals["today"]
 m1, m2, m3, m4 = st.columns(4)
-m1.metric("Coste acumulado", f"${all_stats['cost']:.6f} USD")
-m2.metric("Coste hoy (UTC)", f"${day_stats['cost']:.6f} USD")
-m3.metric("Tokens entrada", f"{all_stats['pin']:,}")
-m4.metric("Tokens salida", f"{all_stats['pout']:,}")
-st.caption(
-    f"Llamadas registradas: {all_stats['n']} · Base de datos local: {DB_PATH.name}. "
-    "Limpiar conversación no borra el registro de costes."
-)
+m1.metric("Acumulado (USD)", f"${totals['all']['cost']:.6f}")
+m2.metric("Hoy UTC (USD)", f"${totals['today']['cost']:.6f}")
+m3.metric("Tokens entrada", f"{totals['all']['pin']:,}")
+m4.metric("Tokens salida", f"{totals['all']['pout']:,}")
 
-file_filter = st.text_input("Filtrar historial por nombre de archivo", value="")
-usage_rows = db_usage_rows(file_filter=file_filter)
-if usage_rows:
-    display_rows = usage_rows[:200]
-    st.dataframe(display_rows, use_container_width=True)
-    out = io.StringIO()
+file_filter = st.text_input("Filtrar por archivo", value="", placeholder="Nombre del archivo...")
+rows = db_usage_rows(file_filter=file_filter)
+if rows:
+    st.dataframe(rows[:100], use_container_width=True)
+    buf = io.StringIO()
     fields = [
         "id", "timestamp_utc", "model", "thinking", "prompt_tokens",
         "completion_tokens", "cached_tokens", "reasoning_tokens",
-        "estimated_cost_usd", "file_name", "file_sha256", "selected_ranges", "price_profile",
+        "estimated_cost_usd", "file_name", "selected_ranges", "price_profile",
     ]
-    writer = csv.DictWriter(out, fieldnames=fields, extrasaction="ignore")
+    writer = csv.DictWriter(buf, fieldnames=fields, extrasaction="ignore")
     writer.writeheader()
-    for row in usage_rows:
-        writer.writerow(row)
-    st.download_button(
-        "Descargar historial filtrado de costes (CSV)",
-        out.getvalue().encode("utf-8"),
-        "chat36_usage.csv",
-        "text/csv",
-    )
-else:
-    st.caption("No hay llamadas registradas que coincidan con el filtro.")
-
-st.caption(
-    "El análisis AST, la selección de fragmentos y la extracción local no consumen API. "
-    "Los costes son estimaciones calculadas con tarifas configuradas y uso reportado por "
-    "DeepSeek; no son una factura oficial. La estimación de tokens es aproximada."
-)
+    writer.writerows(rows)
+    st.download_button("Exportar CSV", buf.getvalue().encode("utf-8"), "chat37_usage.csv", "text/csv")
