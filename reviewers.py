@@ -1,5 +1,25 @@
 """
-RandPunkt — Editorial panel (reviewers.py) — Versión robusta final (v5).
+RandPunkt — Editorial panel (reviewers.py) — Versión robusta final (v7).
+
+Cambios v7 respecto a v6:
+  - Revertido el write-through roto en st.session_state; se mantiene el .clear()
+    puntual en los save_* (solo se ejecuta en una escritura, no en cada rerun).
+  - Añadido threading.RLock global para serializar TODAS las operaciones SFTP
+    (paramiko no es thread-safe; st.cache_resource no es thread-safe).
+  - publish_to_zenodo_idempotent: 2 escrituras del JSON (tras crear depósito y al
+    final) para preservar la idempotencia sin volver a las 4 originales.
+  - Manejo de HTTP 400 en actions/publish como "ya publicado" (recupera DOI vía GET).
+  - _PDF_PATH_CACHE se invalida si la ruta cacheada deja de existir.
+  - _revalidate_permissions: distingue error de red (df vacío) de usuario inexistente.
+  - _perm_ts se resetea al hacer login (fuerza re-validación tras autenticarse).
+  - _cleanup_old_backups cada 20 saves (no en cada uno).
+
+Cambios v6 (mantenidos):
+  - Conexión SFTP persistente vía st.cache_resource (elimina handshakes SSH repetidos).
+  - append_log en modo append real.
+  - Caché de lecturas con TTL 300s.
+  - Lecturas globales (editores, coautores, confirmaciones) fuera del bucle de artículos.
+
 Locks basados en directorios (mkdir) para máxima compatibilidad SFTP.
 Botón de desbloqueo forzado siempre visible para el Jefe.
 """
@@ -9,6 +29,7 @@ import io
 import json
 import os
 import re
+import threading
 import time
 import smtplib
 import zipfile
@@ -69,6 +90,9 @@ LOCK_RELEASE_RETRIES = 3
 
 TOKEN_MAX_AGE_SEC = 30 * 86400
 
+# TTL de las lecturas cacheadas (protege contra reruns espurios)
+CACHE_TTL = 300
+
 # ============================================================
 # HELPERS
 # ============================================================
@@ -89,15 +113,56 @@ def _log_error(context: str, exc: Exception):
         pass
 
 # ============================================================
-# SFTP
+# SFTP — CONEXIÓN PERSISTENTE (CACHEADA) + LOCK GLOBAL
 # ============================================================
-def _sftp_connect():
+# paramiko no es thread-safe; st.cache_resource tampoco. Serializamos todo el
+# acceso SFTP con un RLock global. Esto también protege la recreación de la
+# conexión ante dobles clicks concurrentes.
+_SFTP_LOCK = threading.RLock()
+
+@st.cache_resource(show_spinner=False)
+def _sftp_resource():
+    """Una sola conexión SSH/SFTP por sesión de Streamlit (cacheada)."""
     rs = st.secrets["remote_server"]
     transport = paramiko.Transport((rs["host"], int(rs["port"])))
     key = paramiko.Ed25519Key.from_private_key(StringIO(rs["private_key"]))
     transport.connect(username=rs["user"], pkey=key)
     sftp = paramiko.SFTPClient.from_transport(transport)
     return transport, sftp
+
+def _sftp_connect():
+    """Devuelve la conexión cacheada; la recrea si está muerta. Thread-safe."""
+    with _SFTP_LOCK:
+        tr, sftp = _sftp_resource()
+        try:
+            sftp.stat(".")  # health-check barato
+        except Exception:
+            try:
+                _sftp_resource.clear()
+            except Exception:
+                pass
+            tr, sftp = _sftp_resource()
+        return tr, sftp
+
+def _sftp_close(transport=None, sftp=None):
+    """No-op: la conexión es compartida y cacheada. Se cierra sola al reiniciar el proceso."""
+    pass
+
+# --- Contexto que serializa el uso del canal SFTP ---
+class _SftpSession:
+    """Context manager que adquiere el RLock y devuelve (transport, sftp)."""
+    def __enter__(self):
+        _SFTP_LOCK.acquire()
+        try:
+            self.transport, self.sftp = _sftp_connect()
+        except Exception:
+            _SFTP_LOCK.release()
+            raise
+        return self.transport, self.sftp
+
+    def __exit__(self, exc_type, exc, tb):
+        _SFTP_LOCK.release()
+        return False
 
 def _remote_path(filename: str) -> str:
     rs = st.secrets["remote_server"]
@@ -152,26 +217,23 @@ def _lock_path(name: str) -> str:
     return f"{base}/.locks/{name}"
 
 def _read_lock_info(name: str) -> dict:
-    """Lee el contenido. Si la carpeta está vacía, intenta deducir si es huérfana."""
     try:
-        transport, sftp = _sftp_connect()
-        path = _lock_path(name)
-        try:
-            attr = sftp.stat(path)
-            age_sec = int(time.time() - attr.st_mtime)
-            data = {}
+        with _SftpSession() as (transport, sftp):
+            path = _lock_path(name)
             try:
-                with sftp.open(f"{path}/info.json", "r") as f:
-                    raw = f.read().decode("utf-8")
-                data = json.loads(raw)
-            except Exception:
-                pass # Carpeta vacía o info.json corrupto
-            sftp.close(); transport.close()
-            data["age_sec"] = age_sec
-            return data
-        except IOError:
-            sftp.close(); transport.close()
-            return {}
+                attr = sftp.stat(path)
+                age_sec = int(time.time() - attr.st_mtime)
+                data = {}
+                try:
+                    with sftp.open(f"{path}/info.json", "r") as f:
+                        raw = f.read().decode("utf-8")
+                    data = json.loads(raw)
+                except Exception:
+                    pass
+                data["age_sec"] = age_sec
+                return data
+            except IOError:
+                return {}
     except Exception as e:
         _log_error(f"read lock info {name}", e)
         return {}
@@ -179,55 +241,51 @@ def _read_lock_info(name: str) -> dict:
 def _acquire_lock(name: str, timeout: int = LOCK_TIMEOUT_SEC,
                   max_age_sec: int = LOCK_MAX_AGE) -> str | None:
     try:
-        transport, sftp = _sftp_connect()
-        lock_dir = _lock_path(name).rsplit("/", 1)[0]
-        _ensure_remote_dir(sftp, lock_dir)
-        path = _lock_path(name)
-        deadline = time.time() + timeout
-        
-        while time.time() < deadline:
-            try:
-                attr = sftp.stat(path)
-                age = time.time() - attr.st_mtime
-                
-                # Auto-limpieza de huérfanos (carpetas vacías o viejas)
-                try:
-                    sftp.stat(f"{path}/info.json")
-                    is_empty = False
-                except IOError:
-                    is_empty = True
-                    
-                if age > max_age_sec or (is_empty and age > 5):
-                    try: sftp.remove(f"{path}/info.json")
-                    except IOError: pass
-                    try: sftp.rmdir(path)
-                    except IOError: pass
-            except IOError:
-                pass
+        with _SftpSession() as (transport, sftp):
+            lock_dir = _lock_path(name).rsplit("/", 1)[0]
+            _ensure_remote_dir(sftp, lock_dir)
+            path = _lock_path(name)
+            deadline = time.time() + timeout
 
-            try:
-                sftp.mkdir(path) # Creación atómica (segura)
-                info = {
-                    "login": st.session_state.get("editor_login", ""),
-                    "pid": os.getpid(),
-                    "ts": datetime.now().isoformat(timespec="seconds"),
-                }
+            while time.time() < deadline:
                 try:
-                    with sftp.open(f"{path}/info.json", "w") as f:
-                        f.write(json.dumps(info).encode("utf-8"))
-                except Exception:
-                    pass # Si falla la escritura, el bloqueo sigue existiendo por mkdir
-                sftp.close(); transport.close()
-                return path
-            except IOError as e:
-                msg = str(e).lower()
-                if "exist" in msg or "file exists" in msg:
-                    time.sleep(LOCK_RETRY_SEC)
-                    continue
-                _log_error(f"acquire lock {name}: unexpected IOError", e)
-                break
-        sftp.close(); transport.close()
-        return None
+                    attr = sftp.stat(path)
+                    age = time.time() - attr.st_mtime
+                    try:
+                        sftp.stat(f"{path}/info.json")
+                        is_empty = False
+                    except IOError:
+                        is_empty = True
+
+                    if age > max_age_sec or (is_empty and age > 5):
+                        try: sftp.remove(f"{path}/info.json")
+                        except IOError: pass
+                        try: sftp.rmdir(path)
+                        except IOError: pass
+                except IOError:
+                    pass
+
+                try:
+                    sftp.mkdir(path)
+                    info = {
+                        "login": st.session_state.get("editor_login", ""),
+                        "pid": os.getpid(),
+                        "ts": datetime.now().isoformat(timespec="seconds"),
+                    }
+                    try:
+                        with sftp.open(f"{path}/info.json", "w") as f:
+                            f.write(json.dumps(info).encode("utf-8"))
+                    except Exception:
+                        pass
+                    return path
+                except IOError as e:
+                    msg = str(e).lower()
+                    if "exist" in msg or "file exists" in msg:
+                        time.sleep(LOCK_RETRY_SEC)
+                        continue
+                    _log_error(f"acquire lock {name}: unexpected IOError", e)
+                    break
+            return None
     except Exception as e:
         _log_error(f"acquire lock {name}", e)
         return None
@@ -236,17 +294,15 @@ def _release_lock(name: str, retries: int = LOCK_RELEASE_RETRIES) -> bool:
     last_err = None
     for attempt in range(retries):
         try:
-            transport, sftp = _sftp_connect()
-            path = _lock_path(name)
-            try: sftp.remove(f"{path}/info.json")
-            except IOError: pass
-            try:
-                sftp.rmdir(path)
-                sftp.close(); transport.close()
-                return True
-            except IOError:
-                sftp.close(); transport.close()
-                return True
+            with _SftpSession() as (transport, sftp):
+                path = _lock_path(name)
+                try: sftp.remove(f"{path}/info.json")
+                except IOError: pass
+                try:
+                    sftp.rmdir(path)
+                    return True
+                except IOError:
+                    return True
         except Exception as e:
             last_err = e
             time.sleep(1 + attempt)
@@ -256,18 +312,17 @@ def _release_lock(name: str, retries: int = LOCK_RELEASE_RETRIES) -> bool:
 
 def _break_stale_lock(name: str, max_age_sec: int = LOCK_MAX_AGE):
     try:
-        transport, sftp = _sftp_connect()
-        path = _lock_path(name)
-        try:
-            attr = sftp.stat(path)
-            if time.time() - attr.st_mtime > max_age_sec:
-                try: sftp.remove(f"{path}/info.json")
-                except IOError: pass
-                try: sftp.rmdir(path)
-                except IOError: pass
-        except IOError:
-            pass
-        sftp.close(); transport.close()
+        with _SftpSession() as (transport, sftp):
+            path = _lock_path(name)
+            try:
+                attr = sftp.stat(path)
+                if time.time() - attr.st_mtime > max_age_sec:
+                    try: sftp.remove(f"{path}/info.json")
+                    except IOError: pass
+                    try: sftp.rmdir(path)
+                    except IOError: pass
+            except IOError:
+                pass
     except Exception as e:
         _log_error(f"break stale lock {name}", e)
 
@@ -288,6 +343,8 @@ def _force_release_lock(name: str) -> bool:
 # ============================================================
 # RESOLUCIÓN DE RUTAS
 # ============================================================
+_PDF_PATH_CACHE: dict[str, str] = {}
+
 def _candidate_paths(filename: str, kind: str) -> list[str]:
     rs = st.secrets["remote_server"]
     base = _revista_base()
@@ -302,18 +359,21 @@ def _candidate_paths(filename: str, kind: str) -> list[str]:
 def _download_remote_bytes(filename: str, kind: str) -> bytes | None:
     tried = []
     try:
-        transport, sftp = _sftp_connect()
-        for path in _candidate_paths(filename, kind):
-            tried.append(path)
-            try:
-                sftp.stat(path)
-            except IOError:
-                continue
-            with sftp.open(path, "rb") as f:
-                data = f.read()
-            sftp.close(); transport.close()
-            return data
-        sftp.close(); transport.close()
+        with _SftpSession() as (transport, sftp):
+            cached = _PDF_PATH_CACHE.get(filename)
+            candidates = ([cached] if cached else []) + _candidate_paths(filename, kind)
+            for path in candidates:
+                tried.append(path)
+                try:
+                    sftp.stat(path)
+                except IOError:
+                    if path == cached:
+                        _PDF_PATH_CACHE.pop(filename, None)
+                    continue
+                with sftp.open(path, "rb") as f:
+                    data = f.read()
+                _PDF_PATH_CACHE[filename] = path
+                return data
         print(f"[SFTP] {filename} no encontrado. Rutas probadas: {tried}")
         return None
     except Exception as e:
@@ -345,19 +405,18 @@ def _validate_upload(pdf_bytes: bytes, zip_bytes: bytes) -> tuple[bool, str]:
 
 def _read_csv(filename, columns):
     try:
-        transport, sftp = _sftp_connect()
-        path = _remote_path(filename)
-        try:
-            with sftp.open(path, "r") as f:
-                content = f.read().decode("utf-8")
-            df = pd.read_csv(io.StringIO(content), dtype=str, keep_default_na=False).fillna("")
-            for c in columns:
-                if c not in df.columns: df[c] = ""
-            df = df[columns]
-        except FileNotFoundError:
-            df = pd.DataFrame(columns=columns)
-        sftp.close(); transport.close()
-        return df
+        with _SftpSession() as (transport, sftp):
+            path = _remote_path(filename)
+            try:
+                with sftp.open(path, "r") as f:
+                    content = f.read().decode("utf-8")
+                df = pd.read_csv(io.StringIO(content), dtype=str, keep_default_na=False).fillna("")
+                for c in columns:
+                    if c not in df.columns: df[c] = ""
+                df = df[columns]
+            except FileNotFoundError:
+                df = pd.DataFrame(columns=columns)
+            return df
     except Exception as e:
         _log_error(f"read {filename}", e)
         st.error(f"Error reading {filename}: {e}")
@@ -365,125 +424,135 @@ def _read_csv(filename, columns):
 
 def _save_csv(filename, df, use_global_lock: bool = False):
     try:
-        transport, sftp = _sftp_connect()
-        path = _remote_path(filename)
-        tmp_path = f"{path}.tmp"
-        try:
-            ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-            backup = f"{path}.{ts}.bak"
-            with sftp.open(path, "r") as src:
-                with sftp.open(backup, "w") as dst: dst.write(src.read())
-        except IOError: pass
-        with sftp.open(tmp_path, "w") as f:
-            f.write(df.to_csv(index=False).encode("utf-8"))
-        try: sftp.remove(path)
-        except IOError: pass
-        try:
-            sftp.rename(tmp_path, path)
-        except Exception as e:
-            _log_error(f"rename {tmp_path} -> {path}", e)
-            sftp.close(); transport.close()
-            return False
-        _cleanup_old_backups(sftp, os.path.basename(filename))
-        sftp.close(); transport.close()
-        return True
+        with _SftpSession() as (transport, sftp):
+            path = _remote_path(filename)
+            tmp_path = f"{path}.tmp"
+            try:
+                ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+                backup = f"{path}.{ts}.bak"
+                with sftp.open(path, "r") as src:
+                    with sftp.open(backup, "w") as dst: dst.write(src.read())
+            except IOError: pass
+            with sftp.open(tmp_path, "w") as f:
+                f.write(df.to_csv(index=False).encode("utf-8"))
+            try: sftp.remove(path)
+            except IOError: pass
+            try:
+                sftp.rename(tmp_path, path)
+            except Exception as e:
+                _log_error(f"rename {tmp_path} -> {path}", e)
+                return False
+            # Cleanup backups cada 20 saves (no en cada uno)
+            n = st.session_state.get("_n_saves_total", 0) + 1
+            st.session_state["_n_saves_total"] = n
+            if n % 20 == 0:
+                _cleanup_old_backups(sftp, os.path.basename(filename))
+            return True
     except Exception as e:
         _log_error(f"save {filename}", e)
         st.error(f"Error saving {filename}: {e}")
         return False
 
-@st.cache_data(ttl=30, show_spinner=False)
-def read_articles():       return _read_csv(st.secrets["csv"]["articulos_file"], COLS_ARTICULOS)
+# --- Lecturas cacheadas con TTL 300s; .clear() puntual en save_* ---
+@st.cache_data(ttl=CACHE_TTL, show_spinner=False)
+def read_articles():
+    return _read_csv(st.secrets["csv"]["articulos_file"], COLS_ARTICULOS)
 
 def save_articles(df):
     success = _save_csv(st.secrets["csv"]["articulos_file"], df)
-    if success: read_articles.clear()
+    if success:
+        try: read_articles.clear()
+        except Exception: pass
     return success
 
-@st.cache_data(ttl=30, show_spinner=False)
-def read_versions():       return _read_csv(st.secrets["csv"]["versiones_file"], COLS_VERSIONES)
+@st.cache_data(ttl=CACHE_TTL, show_spinner=False)
+def read_versions():
+    return _read_csv(st.secrets["csv"]["versiones_file"], COLS_VERSIONES)
 
 def save_versions(df):
     success = _save_csv(st.secrets["csv"]["versiones_file"], df)
-    if success: read_versions.clear()
+    if success:
+        try: read_versions.clear()
+        except Exception: pass
     return success
 
-@st.cache_data(ttl=30, show_spinner=False)
-def read_confirmations():  return _read_csv(st.secrets["csv"]["confirmaciones_file"], COLS_CONFIRMACIONES)
+@st.cache_data(ttl=CACHE_TTL, show_spinner=False)
+def read_confirmations():
+    return _read_csv(st.secrets["csv"]["confirmaciones_file"], COLS_CONFIRMACIONES)
 
 def save_confirmations(df):
     success = _save_csv(st.secrets["csv"]["confirmaciones_file"], df, use_global_lock=False)
-    if success: read_confirmations.clear()
+    if success:
+        try: read_confirmations.clear()
+        except Exception: pass
     return success
 
-@st.cache_data(ttl=30, show_spinner=False)
+@st.cache_data(ttl=CACHE_TTL, show_spinner=False)
 def read_coauthors():
     try:
-        transport, sftp = _sftp_connect()
-        path = _remote_path(st.secrets["csv"]["coautores_file"])
-        try:
-            with sftp.open(path, "r") as f:
-                content = f.read().decode("utf-8")
-            df = pd.read_csv(io.StringIO(content), dtype=str, skipinitialspace=True).fillna("")
-            df.columns = [c.strip() for c in df.columns]
-            if "Nombre" not in df.columns or "Email" not in df.columns:
-                sftp.close(); transport.close()
+        with _SftpSession() as (transport, sftp):
+            path = _remote_path(st.secrets["csv"]["coautores_file"])
+            try:
+                with sftp.open(path, "r") as f:
+                    content = f.read().decode("utf-8")
+                df = pd.read_csv(io.StringIO(content), dtype=str, skipinitialspace=True).fillna("")
+                df.columns = [c.strip() for c in df.columns]
+                if "Nombre" not in df.columns or "Email" not in df.columns:
+                    return pd.DataFrame(columns=COLS_COAUTORES)
+                df["Nombre"] = df["Nombre"].str.strip()
+                df["Email"] = df["Email"].str.strip().str.replace(r"^<|>$", "", regex=True)
+                df = df[(df["Nombre"] != "") & (df["Email"] != "")].reset_index(drop=True)
+                return df[COLS_COAUTORES]
+            except FileNotFoundError:
                 return pd.DataFrame(columns=COLS_COAUTORES)
-            df["Nombre"] = df["Nombre"].str.strip()
-            df["Email"] = df["Email"].str.strip().str.replace(r"^<|>$", "", regex=True)
-            df = df[(df["Nombre"] != "") & (df["Email"] != "")].reset_index(drop=True)
-            sftp.close(); transport.close()
-            return df[COLS_COAUTORES]
-        except FileNotFoundError:
-            sftp.close(); transport.close()
-            return pd.DataFrame(columns=COLS_COAUTORES)
     except Exception as e:
         _log_error("read coauthors", e)
         return pd.DataFrame(columns=COLS_COAUTORES)
 
 def save_coauthors(df):
     success = _save_csv(st.secrets["csv"]["coautores_file"], df)
-    if success: read_coauthors.clear()
+    if success:
+        try: read_coauthors.clear()
+        except Exception: pass
     return success
 
-@st.cache_data(ttl=30, show_spinner=False)
-def read_editores():    return _read_csv(st.secrets["csv"]["editores_file"], ["login", "password", "level", "email"])
+@st.cache_data(ttl=CACHE_TTL, show_spinner=False)
+def read_editores():
+    return _read_csv(st.secrets["csv"]["editores_file"], ["login", "password", "level", "email"])
 
-@st.cache_data(ttl=30, show_spinner=False)
+@st.cache_data(ttl=CACHE_TTL, show_spinner=False)
 def get_submission(tracking_id):
     try:
-        transport, sftp = _sftp_connect()
-        base = _revista_base()
-        for sub in [f"{base}/METADATA", f"{base}/BOOKS/metadata"]:
-            try:
-                with sftp.open(f"{sub}/{tracking_id}.json", "r") as f:
-                    data = json.loads(f.read().decode("utf-8"))
-                sftp.close(); transport.close()
-                return data
-            except FileNotFoundError:
-                continue
-        sftp.close(); transport.close()
-        return None
+        with _SftpSession() as (transport, sftp):
+            base = _revista_base()
+            for sub in [f"{base}/METADATA", f"{base}/BOOKS/metadata"]:
+                try:
+                    with sftp.open(f"{sub}/{tracking_id}.json", "r") as f:
+                        data = json.loads(f.read().decode("utf-8"))
+                    return data
+                except FileNotFoundError:
+                    continue
+            return None
     except Exception as e:
         _log_error(f"get_submission {tracking_id}", e)
         return None
 
 def save_submission_json(tracking_id, data):
     try:
-        transport, sftp = _sftp_connect()
-        base = _revista_base()
-        if tracking_id.startswith("BK-"):
-            json_path = f"{base}/BOOKS/metadata/{tracking_id}.json"
-        else:
-            json_path = f"{base}/METADATA/{tracking_id}.json"
-        tmp = f"{json_path}.tmp"
-        with sftp.open(tmp, "w") as f:
-            f.write(json.dumps(data, indent=2).encode("utf-8"))
-        try: sftp.remove(json_path)
-        except IOError: pass
-        sftp.rename(tmp, json_path)
-        sftp.close(); transport.close()
-        get_submission.clear()
+        with _SftpSession() as (transport, sftp):
+            base = _revista_base()
+            if tracking_id.startswith("BK-"):
+                json_path = f"{base}/BOOKS/metadata/{tracking_id}.json"
+            else:
+                json_path = f"{base}/METADATA/{tracking_id}.json"
+            tmp = f"{json_path}.tmp"
+            with sftp.open(tmp, "w") as f:
+                f.write(json.dumps(data, indent=2).encode("utf-8"))
+            try: sftp.remove(json_path)
+            except IOError: pass
+            sftp.rename(tmp, json_path)
+        try: get_submission.clear()
+        except Exception: pass
         return True
     except Exception as e:
         _log_error(f"save_submission_json {tracking_id}", e)
@@ -494,19 +563,18 @@ def save_submission_json(tracking_id, data):
 # LOG / TOKENS
 # ============================================================
 def append_log(action, articulo_id, detail=""):
+    """Append real (sin leer+reescribir el log completo)."""
     try:
-        transport, sftp = _sftp_connect()
-        log_path = _remote_path(st.secrets["csv"]["log_file"])
-        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        line = f"{ts} | {action:14s} | {articulo_id:15s} | {detail}\n"
-        try:
-            with sftp.open(log_path, "r") as f:
-                existing = f.read().decode("utf-8")
-        except FileNotFoundError:
-            existing = ""
-        with sftp.open(log_path, "w") as f:
-            f.write((existing + line).encode("utf-8"))
-        sftp.close(); transport.close()
+        with _SftpSession() as (transport, sftp):
+            log_path = _remote_path(st.secrets["csv"]["log_file"])
+            ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            line = f"{ts} | {action:14s} | {articulo_id:15s} | {detail}\n"
+            try:
+                with sftp.open(log_path, "a") as f:
+                    f.write(line.encode("utf-8"))
+            except IOError:
+                with sftp.open(log_path, "w") as f:
+                    f.write(line.encode("utf-8"))
     except Exception as e:
         print(f"[LOG] {e}")
 
@@ -671,16 +739,14 @@ Editorial Team — RandPunkt Journal
 # ============================================================
 def _invalidate_issue_pdf_cache(volume: int, issue: int) -> bool:
     try:
-        transport, sftp = _sftp_connect()
-        base = _revista_base()
-        issue_pdf = f"{base}/ISSUES/RandPunkt_Vol{volume}_Issue{issue}.pdf"
-        try: sftp.stat(issue_pdf)
-        except IOError:
-            append_log("ISSUE-PDF-NOTFOUND", "-", issue_pdf)
-            sftp.close(); transport.close()
-            return False
-        sftp.remove(issue_pdf)
-        sftp.close(); transport.close()
+        with _SftpSession() as (transport, sftp):
+            base = _revista_base()
+            issue_pdf = f"{base}/ISSUES/RandPunkt_Vol{volume}_Issue{issue}.pdf"
+            try: sftp.stat(issue_pdf)
+            except IOError:
+                append_log("ISSUE-PDF-NOTFOUND", "-", issue_pdf)
+                return False
+            sftp.remove(issue_pdf)
         append_log("ISSUE-PDF-INVALIDATE", "-", issue_pdf)
         return True
     except Exception as e:
@@ -697,38 +763,36 @@ def upload_version(articulo_id, pdf_bytes, zip_bytes, pdf_name, zip_name, notas)
     if not lock: return False, _format_lock_error(lock_key)
 
     try:
-        transport, sftp = _sftp_connect()
-        versions_dir = f"{st.secrets['remote_server']['dir'].rstrip('/')}/versiones"
-        _ensure_remote_dir(sftp, versions_dir)
+        with _SftpSession() as (transport, sftp):
+            versions_dir = f"{st.secrets['remote_server']['dir'].rstrip('/')}/versiones"
+            _ensure_remote_dir(sftp, versions_dir)
 
-        submission_data = get_submission(articulo_id)
-        if not submission_data:
-            sftp.close(); transport.close()
-            return False, "Metadata JSON not found."
+            submission_data = get_submission(articulo_id)
+            if not submission_data:
+                return False, "Metadata JSON not found."
 
-        current_version = submission_data.get("current_version", 1)
-        next_version = current_version + 1
-        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-        safe_pdf = re.sub(r"[^A-Za-z0-9._-]", "_", pdf_name)
-        safe_zip = re.sub(r"[^A-Za-z0-9._-]", "_", zip_name)
-        pdf_remote_name = f"{articulo_id}_v{next_version}_{ts}_{safe_pdf}"
-        zip_remote_name = f"{articulo_id}_v{next_version}_{ts}_{safe_zip}"
+            current_version = submission_data.get("current_version", 1)
+            next_version = current_version + 1
+            ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+            safe_pdf = re.sub(r"[^A-Za-z0-9._-]", "_", pdf_name)
+            safe_zip = re.sub(r"[^A-Za-z0-9._-]", "_", zip_name)
+            pdf_remote_name = f"{articulo_id}_v{next_version}_{ts}_{safe_pdf}"
+            zip_remote_name = f"{articulo_id}_v{next_version}_{ts}_{safe_zip}"
 
-        with sftp.open(f"{versions_dir}/{pdf_remote_name}", "wb") as f:
-            f.write(pdf_bytes)
-        with sftp.open(f"{versions_dir}/{zip_remote_name}", "wb") as f:
-            f.write(zip_bytes)
+            with sftp.open(f"{versions_dir}/{pdf_remote_name}", "wb") as f:
+                f.write(pdf_bytes)
+            with sftp.open(f"{versions_dir}/{zip_remote_name}", "wb") as f:
+                f.write(zip_bytes)
 
-        submission_data["current_version"] = next_version
-        submission_data.setdefault("versions", []).append({
-            "version": next_version,
-            "submitted_at": datetime.now().isoformat(timespec="seconds"),
-            "pdf": pdf_remote_name,
-            "supplementary_zip": zip_remote_name,
-            "notes": notas or f"Version {next_version} uploaded by editor",
-            "approvals": [],
-        })
-        sftp.close(); transport.close()
+            submission_data["current_version"] = next_version
+            submission_data.setdefault("versions", []).append({
+                "version": next_version,
+                "submitted_at": datetime.now().isoformat(timespec="seconds"),
+                "pdf": pdf_remote_name,
+                "supplementary_zip": zip_remote_name,
+                "notes": notas or f"Version {next_version} uploaded by editor",
+                "approvals": [],
+            })
 
         save_submission_json(articulo_id, submission_data)
 
@@ -762,80 +826,80 @@ def import_from_revista():
     lock = _acquire_lock(lock_key, timeout=LOCK_TIMEOUT_SEC, max_age_sec=LOCK_MAX_AGE)
     if not lock: return 0, [_format_lock_error(lock_key)]
     try:
-        transport, sftp = _sftp_connect()
-        base = _revista_base()
-        metadata_dir = f"{base}/METADATA"
-        pdf_dir = f"{base}/PDF"
-        zip_dir = f"{base}/ZIP"
-        versions_dir = f"{rs['dir'].rstrip('/')}/versiones"
-        _ensure_remote_dir(sftp, versions_dir)
+        with _SftpSession() as (transport, sftp):
+            base = _revista_base()
+            metadata_dir = f"{base}/METADATA"
+            pdf_dir = f"{base}/PDF"
+            zip_dir = f"{base}/ZIP"
+            versions_dir = f"{rs['dir'].rstrip('/')}/versiones"
+            _ensure_remote_dir(sftp, versions_dir)
 
-        submissions = []
-        try:
-            for fname in sorted(sftp.listdir(metadata_dir)):
-                if not fname.endswith(".json"): continue
-                try:
-                    with sftp.open(f"{metadata_dir}/{fname}", "r") as f:
-                        submissions.append(json.loads(f.read().decode("utf-8")))
-                except Exception as e:
-                    _log_error(f"import read {fname}", e)
-        except FileNotFoundError:
-            pass
+            submissions = []
+            try:
+                for fname in sorted(sftp.listdir(metadata_dir)):
+                    if not fname.endswith(".json"): continue
+                    try:
+                        with sftp.open(f"{metadata_dir}/{fname}", "r") as f:
+                            submissions.append(json.loads(f.read().decode("utf-8")))
+                    except Exception as e:
+                        _log_error(f"import read {fname}", e)
+            except FileNotFoundError:
+                pass
 
-        df_art = read_articles()
-        df_ver = read_versions()
-        existing = set(df_art["articulo_id"].tolist()) if not df_art.empty else set()
-        new_art_rows, new_ver_rows = [], []
+            df_art = read_articles()
+            df_ver = read_versions()
+            existing = set(df_art["articulo_id"].tolist()) if not df_art.empty else set()
+            new_art_rows, new_ver_rows = [], []
 
-        for data in submissions:
-            art_id = data.get("tracking_id", "")
-            if not art_id or art_id in existing: continue
-            titulo = (data.get("titulo") or "").strip()
-            if not titulo:
-                errors.append(f"{art_id}: sin título, se omite.")
-                continue
+            for data in submissions:
+                art_id = data.get("tracking_id", "")
+                if not art_id or art_id in existing: continue
+                titulo = (data.get("titulo") or "").strip()
+                if not titulo:
+                    errors.append(f"{art_id}: sin título, se omite.")
+                    continue
 
-            versions = data.get("versions", [])
-            fecha = versions[0].get("submitted_at", "") if versions else ""
-            pdf_name = os.path.basename(versions[0].get("pdf", "")) if versions else ""
-            zip_name = os.path.basename(versions[0].get("supplementary_zip", "")) if versions else ""
+                versions = data.get("versions", [])
+                fecha = versions[0].get("submitted_at", "") if versions else ""
+                pdf_name = os.path.basename(versions[0].get("pdf", "")) if versions else ""
+                zip_name = os.path.basename(versions[0].get("supplementary_zip", "")) if versions else ""
 
-            pdf_ok = False
-            zip_ok = False
-            if pdf_name:
-                try:
-                    sftp.get(f"{pdf_dir}/{pdf_name}", f"{versions_dir}/{pdf_name}")
-                    pdf_ok = True
-                except Exception as e:
-                    _log_error(f"import copy pdf {pdf_name}", e)
-                    errors.append(f"{art_id}: no se pudo copiar PDF {pdf_name}")
-            if zip_name:
-                try:
-                    sftp.get(f"{zip_dir}/{zip_name}", f"{versions_dir}/{zip_name}")
-                    zip_ok = True
-                except Exception as e:
-                    _log_error(f"import copy zip {zip_name}", e)
-                    errors.append(f"{art_id}: no se pudo copiar ZIP {zip_name}")
+                pdf_ok = False
+                zip_ok = False
+                if pdf_name:
+                    try:
+                        sftp.get(f"{pdf_dir}/{pdf_name}", f"{versions_dir}/{pdf_name}")
+                        pdf_ok = True
+                    except Exception as e:
+                        _log_error(f"import copy pdf {pdf_name}", e)
+                        errors.append(f"{art_id}: no se pudo copiar PDF {pdf_name}")
+                if zip_name:
+                    try:
+                        sftp.get(f"{zip_dir}/{zip_name}", f"{versions_dir}/{zip_name}")
+                        zip_ok = True
+                    except Exception as e:
+                        _log_error(f"import copy zip {zip_name}", e)
+                        errors.append(f"{art_id}: no se pudo copiar ZIP {zip_name}")
 
-            new_art_rows.append({
-                "articulo_id": art_id, "tipo": "articulo",
-                "titulo": titulo,
-                "ruta_pdf": f"versiones/{pdf_name}" if pdf_ok else "",
-                "ruta_cover": "", "fecha_creacion": fecha,
-                "estado": wf.STATE_EN_REVISION,
-                "isbn": "", "motivo_retiro": "", "fecha_retiro": "",
-                "idioma_original": data.get("original_language", ""),
-                "formato_original": data.get("original_format", ""),
-                "editor_asignado": "", "arbitraje_confirmado": "0",
-                "volume": "", "issue": "", "published_at": "",
-            })
-            if pdf_ok:
-                new_ver_rows.append({
-                    "articulo_id": art_id, "fecha": fecha,
-                    "ruta_pdf": f"versiones/{pdf_name}",
-                    "nombre_archivo": pdf_name,
-                    "notas": "Initial submission (imported)",
+                new_art_rows.append({
+                    "articulo_id": art_id, "tipo": "articulo",
+                    "titulo": titulo,
+                    "ruta_pdf": f"versiones/{pdf_name}" if pdf_ok else "",
+                    "ruta_cover": "", "fecha_creacion": fecha,
+                    "estado": wf.STATE_EN_REVISION,
+                    "isbn": "", "motivo_retiro": "", "fecha_retiro": "",
+                    "idioma_original": data.get("original_language", ""),
+                    "formato_original": data.get("original_format", ""),
+                    "editor_asignado": "", "arbitraje_confirmado": "0",
+                    "volume": "", "issue": "", "published_at": "",
                 })
+                if pdf_ok:
+                    new_ver_rows.append({
+                        "articulo_id": art_id, "fecha": fecha,
+                        "ruta_pdf": f"versiones/{pdf_name}",
+                        "nombre_archivo": pdf_name,
+                        "notas": "Initial submission (imported)",
+                    })
 
         if new_art_rows:
             df_art = pd.concat([df_art, pd.DataFrame(new_art_rows)], ignore_index=True)
@@ -845,7 +909,6 @@ def import_from_revista():
         if new_ver_rows:
             df_ver = pd.concat([df_ver, pd.DataFrame(new_ver_rows)], ignore_index=True)
             save_versions(df_ver)
-        sftp.close(); transport.close()
         return imported, errors
     except Exception as e:
         _log_error("import_from_revista", e)
@@ -965,6 +1028,12 @@ def _refresh_bucket_url(api_url: str, dep_id: int, headers_json: dict) -> str:
     return dep_info.get("links", {}).get("bucket", "")
 
 def publish_to_zenodo_idempotent(articulo_id, submission_data, pdf_bytes, volume=None, issue=None, publication_date=None):
+    """
+    Idempotente. Escrituras del JSON:
+      - write #1: tras crear el depósito (persiste dep_id para evitar duplicados).
+      - write #2: al final (persiste published, doi, url).
+    Maneja HTTP 400 en actions/publish como "ya publicado" y recupera DOI vía GET.
+    """
     try:
         api_url, token = _zenodo_config()
         if not token: return False, "Zenodo token no configurado", ""
@@ -1002,24 +1071,27 @@ def publish_to_zenodo_idempotent(articulo_id, submission_data, pdf_bytes, volume
             zen = {"environment": current_env}
             submission_data["zenodo"] = zen
 
+        # --- Crear depósito si no existe ---
         if not dep_id:
             r = _zenodo_request("POST", f"{api_url}/deposit/depositions", headers=headers_json, json_data={"metadata": metadata})
             dep = r.json()
-            if "id" not in dep or "links" not in dep: return False, f"Respuesta inesperada de Zenodo: {str(dep)[:200]}", ""
+            if "id" not in dep or "links" not in dep:
+                return False, f"Respuesta inesperada de Zenodo: {str(dep)[:200]}", ""
             dep_id = dep["id"]
             zen["deposition_id"] = dep_id
             zen["bucket_url"] = dep["links"].get("bucket", "")
             zen["environment"] = current_env
             zen["created_at"] = datetime.now().isoformat(timespec="seconds")
             submission_data["zenodo"] = zen
+            # write #1: persistir dep_id para idempotencia
             save_submission_json(articulo_id, submission_data)
 
+        # --- Subir archivo si aún no se ha subido ---
         if not zen.get("file_uploaded"):
             bucket_url = _refresh_bucket_url(api_url, dep_id, headers_json)
             if not bucket_url: return False, "Zenodo no devolvió bucket_url.", ""
             zen["bucket_url"] = bucket_url
             submission_data["zenodo"] = zen
-            save_submission_json(articulo_id, submission_data)
 
             if not _is_valid_pdf(pdf_bytes): return False, "El archivo no es un PDF válido.", ""
             filename = f"{articulo_id}.pdf"
@@ -1029,20 +1101,40 @@ def publish_to_zenodo_idempotent(articulo_id, submission_data, pdf_bytes, volume
             zen["file_uploaded"] = True
             zen["uploaded_at"] = datetime.now().isoformat(timespec="seconds")
             submission_data["zenodo"] = zen
-            save_submission_json(articulo_id, submission_data)
 
+        # --- Publicar si aún no se ha publicado ---
         if not zen.get("published"):
-            r = _zenodo_request("POST", f"{api_url}/deposit/depositions/{dep_id}/actions/publish", headers=headers_json)
-            published = r.json()
-            if "doi" not in published and "links" not in published: return False, f"Error al publicar en Zenodo: {str(published)[:200]}", ""
-            zen["doi"] = published.get("doi", "")
-            zen["url"] = published.get("links", {}).get("record_html", "")
-            zen["published"] = True
-            zen["published_at"] = datetime.now().isoformat(timespec="seconds")
+            try:
+                r = _zenodo_request("POST", f"{api_url}/deposit/depositions/{dep_id}/actions/publish", headers=headers_json)
+                published = r.json()
+                if "doi" not in published and "links" not in published:
+                    return False, f"Error al publicar en Zenodo: {str(published)[:200]}", ""
+                zen["doi"] = published.get("doi", "")
+                zen["url"] = published.get("links", {}).get("record_html", "")
+                zen["published"] = True
+                zen["published_at"] = datetime.now().isoformat(timespec="seconds")
+            except requests.HTTPError as e:
+                # 400 = ya publicado (o error de validación). Intentar recuperar vía GET.
+                resp = getattr(e, "response", None)
+                status = getattr(resp, "status_code", None)
+                if status == 400:
+                    try:
+                        r = _zenodo_request("GET", f"{api_url}/deposit/depositions/{dep_id}", headers=headers_json)
+                        dep_info = r.json()
+                        zen["doi"] = dep_info.get("doi", "")
+                        zen["url"] = dep_info.get("links", {}).get("record_html", "")
+                        zen["published"] = True
+                        zen["published_at"] = datetime.now().isoformat(timespec="seconds")
+                        append_log("ZENODO-ALREADY-PUBLISHED", articulo_id, f"dep {dep_id}")
+                    except Exception as e2:
+                        return False, f"Error al publicar (400) y no se pudo recuperar el DOI: {e2}", ""
+                else:
+                    return False, f"Error al publicar en Zenodo: {e}", ""
             zen["environment"] = current_env
             submission_data["zenodo"] = zen
-            save_submission_json(articulo_id, submission_data)
 
+        # --- write #2: estado final ---
+        save_submission_json(articulo_id, submission_data)
         return True, zen.get("doi", ""), zen.get("url", "")
     except Exception as e:
         _log_error(f"publish_to_zenodo {articulo_id}", e)
@@ -1061,7 +1153,7 @@ def _advance_if_all_approved(articulo_id: str) -> tuple[bool, str]:
         conf = df_conf[df_conf["articulo_id"] == articulo_id]
         if conf.empty: return False, "Sin coautores invitados."
         if not conf[conf["aprobado"] != "1"].empty: return False, f"Pendientes: {len(conf[conf['aprobado'] != '1'])} coautor(es)."
-        
+
         df_art = read_articles()
         mask = df_art["articulo_id"] == articulo_id
         if not mask.any(): return False, "Artículo no encontrado."
@@ -1084,10 +1176,23 @@ def _advance_if_all_approved(articulo_id: str) -> tuple[bool, str]:
         _release_lock(lock_key)
 
 def _revalidate_permissions() -> bool:
+    """
+    Cacheado 60s en session_state. Distingue:
+      - error de lectura (df vacío) → no cierra sesión, avisa.
+      - usuario inexistente (df con datos pero sin el login) → cierra sesión.
+    """
+    now = time.time()
+    if now - st.session_state.get("_perm_ts", 0) < 60:
+        return True
+    st.session_state["_perm_ts"] = now
+
     login = st.session_state.get("editor_login", "")
     level = st.session_state.get("editor_level", 1)
     if not login: return False
     df_ed = read_editores()
+    if df_ed.empty:
+        st.warning("No se pudo verificar tu cuenta en este momento (error de lectura). Se reintentará.")
+        return True  # No cerramos sesión por un fallo de red transitorio
     row = df_ed[df_ed["login"] == login]
     if row.empty:
         st.error("Tu cuenta ya no existe. Cerrando sesión.")
@@ -1157,7 +1262,11 @@ def tab_articles():
     col_title, col_refresh = st.columns([5, 1])
     with col_refresh:
         if st.button("🔄 Refresh Data", use_container_width=True):
-            read_articles.clear(); read_versions.clear(); read_confirmations.clear(); read_coauthors.clear(); read_editores.clear(); get_submission.clear(); st.rerun()
+            read_articles.clear(); read_versions.clear(); read_confirmations.clear()
+            read_coauthors.clear(); read_editores.clear(); get_submission.clear()
+            st.session_state["_perm_ts"] = 0
+            _PDF_PATH_CACHE.clear()
+            st.rerun()
 
     if is_chief:
         c1, c2, c3 = st.columns([2, 1, 1])
@@ -1201,11 +1310,17 @@ def tab_articles():
         st.dataframe(df_art[["articulo_id", "tipo", "titulo", "estado", "arbitraje_confirmado", "editor_asignado"]], use_container_width=True)
 
     st.markdown("### Detail")
+
+    # --- Lecturas globales UNA SOLA VEZ (fuera del bucle) ---
+    _df_conf_all      = read_confirmations()
+    _df_coauthors_all = read_coauthors()
+    _df_ed_all        = read_editores()
+
     for idx, row in df_art.iterrows():
         aid = row["articulo_id"]
         icon = "📚" if row["tipo"] == "libro" else "📄"
         header = f"{icon} {aid} — {row['titulo']}  |  status: {row['estado']}  |  assigned: {row['editor_asignado'] or 'None'}"
-        
+
         with st.expander(header):
             c1, c2 = st.columns([4, 2])
             with c1:
@@ -1228,8 +1343,7 @@ def tab_articles():
 
                 st.markdown("---")
                 st.markdown("**Coauthors**")
-                df_conf = read_confirmations()
-                existing = df_conf[df_conf["articulo_id"] == aid]
+                existing = _df_conf_all[_df_conf_all["articulo_id"] == aid]
                 if not existing.empty: st.dataframe(existing[["nombre", "email", "aprobado", "fecha_aprobacion"]], use_container_width=True)
                 else: st.info("No coauthors invited yet.")
 
@@ -1239,7 +1353,7 @@ def tab_articles():
                         new_email = st.text_input("Email", key=f"new_email_{aid}")
                         if st.form_submit_button("Add coauthor", use_container_width=True):
                             if new_name and new_email:
-                                df_coauthors = read_coauthors()
+                                df_coauthors = _df_coauthors_all.copy()
                                 new_row = pd.DataFrame([{"Nombre": new_name, "Email": new_email}])
                                 df_coauthors = pd.concat([df_coauthors, new_row], ignore_index=True).drop_duplicates(subset=["Email"], keep="last").reset_index(drop=True)
                                 if save_coauthors(df_coauthors):
@@ -1256,12 +1370,12 @@ def tab_articles():
                             if pdf_name_latest:
                                 with st.spinner("Preparando PDF adjunto..."): pdf_bytes_latest = _download_remote_bytes(pdf_name_latest, "pdf")
 
-                        df_coauthors = read_coauthors()
+                        df_coauthors = _df_coauthors_all.copy()
                         author = sub2.get("corresponding_author", {}) or {}
                         a_name = author.get("name", "").strip(); a_email = author.get("email", "").strip()
                         if a_name and a_email and a_email not in df_coauthors["Email"].values:
                             df_coauthors = pd.concat([df_coauthors, pd.DataFrame([{"Nombre": a_name, "Email": a_email}])], ignore_index=True)
-                        
+
                         if df_coauthors.empty: st.warning("No coauthors available.")
                         else:
                             existing_emails = set(existing["email"].tolist()) if not existing.empty else set()
@@ -1312,7 +1426,7 @@ def tab_articles():
                 if is_chief:
                     st.markdown("---")
                     st.markdown("**Assign / reassign editor**")
-                    df_ed = read_editores()
+                    df_ed = _df_ed_all
                     l1 = df_ed[df_ed["level"].astype(str) == "1"]["login"].tolist() if "level" in df_ed else []
                     current = row["editor_asignado"]; opts = ["— Unassigned —"] + l1
                     idx0 = opts.index(current) if current in opts else 0
@@ -1343,16 +1457,15 @@ def tab_articles():
                     st.caption("**Lock management**")
                     _lock_ops = ["publish", "upload", "advance", "retire", "restore", "assign"]
                     _active_locks = []
-                    for _op in _lock_ops:
-                        _ln = _lock_name(aid, _op)
-                        try:
-                            _tr, _sftp = _sftp_connect()
-                            _sftp.stat(_lock_path(_ln))
-                            _active_locks.append(_op)
-                            _sftp.close(); _tr.close()
-                        except IOError:
-                            pass
-                    
+                    with _SftpSession() as (_tr, _sftp):
+                        for _op in _lock_ops:
+                            _ln = _lock_name(aid, _op)
+                            try:
+                                _sftp.stat(_lock_path(_ln))
+                                _active_locks.append(_op)
+                            except IOError:
+                                pass
+
                     if _active_locks:
                         st.error(f"🔒 Se detectaron bloqueos activos: {', '.join(_active_locks)}")
                         if st.button("🔓 Forzar liberación de TODOS los locks", key=f"force_unlock_{aid}", use_container_width=True):
@@ -1556,6 +1669,12 @@ def tab_articles():
                                         st.session_state[f"retirando_{aid}"] = False; st.rerun()
 
 def main():
+    # Resetear _perm_ts SOLO al inicio de una nueva sesión autenticada
+    # (no en cada rerun, o anularíamos el caché de 60s de _revalidate_permissions)
+    if "authenticated" in st.session_state and not st.session_state.get("_session_started", False):
+        st.session_state["_perm_ts"] = 0
+        st.session_state["_session_started"] = True
+
     if not authenticate_user(): return
     logout_button()
     st.title("🧑‍⚖️ Reviewers Management")
