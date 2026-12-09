@@ -1,7 +1,14 @@
 """
-RandPunkt — Editorial panel (reviewers.py) — Versión robusta final (v7).
+RandPunkt — Editorial panel (reviewers.py) — Versión robusta final (v8).
 
-Cambios v7 respecto a v6:
+Cambios v8 respecto a v7:
+  - build_zenodo_metadata distingue explícitamente entre article y book.
+  - Para book: añade imprint_publisher, imprint_isbn, imprint_place (solo si no son null/vacíos).
+  - Para book: NO añade journal_title/journal_volume/journal_issue.
+  - Para book: NO añade "Volume X, Issue Y" ni "peer-reviewed" a keywords.
+  - publication_date prioriza published_at sobre submitted_at.
+
+Cambios v7 (mantenidos):
   - Revertido el write-through roto en st.session_state; se mantiene el .clear()
     puntual en los save_* (solo se ejecuta en una escritura, no en cada rerun).
   - Añadido threading.RLock global para serializar TODAS las operaciones SFTP
@@ -976,26 +983,72 @@ def build_zenodo_metadata(submission):
         if sec.get("code"): keywords.append(f"MSC {sec['code']}")
     if submission.get("original_language"): keywords.append(f"Original language: {submission['original_language']}")
     if submission.get("original_format"): keywords.append(f"Original format: {submission['original_format']}")
-    keywords.extend(["mathematics", "peer-reviewed"])
 
-    tmap = {"Short Research Article": "article", "Scoped Expository Article": "article", "Original Research Article": "article", "Research Article": "article", "Book": "book", "Book Chapter": "section"}
-    pub_date = submission.get("published_at") or datetime.now().strftime("%Y-%m-%d")
-    if submission.get("volume") and submission.get("issue"): keywords.append(f"Volume {submission['volume']}, Issue {submission['issue']}")
+    # --- Detección de tipo de publicación ---
+    tmap = {
+        "Short Research Article": "article",
+        "Scoped Expository Article": "article",
+        "Original Research Article": "article",
+        "Research Article": "article",
+        "Book": "book",
+        "Book Chapter": "section",
+    }
+    publication_type = tmap.get(submission.get("article_type"), "article")
+
+    # --- Keywords específicas según tipo ---
+    if publication_type == "article":
+        keywords.extend(["mathematics", "peer-reviewed"])
+        if submission.get("volume") and submission.get("issue"):
+            keywords.append(f"Volume {submission['volume']}, Issue {submission['issue']}")
+    else:
+        # book / section: keywords genéricas, sin volume/issue ni peer-reviewed
+        keywords.extend(["mathematics"])
+
+    # --- Fecha de publicación: prioriza published_at, cae a submitted_at ---
+    pub_date = (submission.get("published_at") or "").strip()
+    if not pub_date:
+        submitted = submission.get("submitted_at", "")
+        if not submitted:
+            versions = submission.get("versions", [])
+            if versions:
+                submitted = versions[0].get("submitted_at", "")
+        pub_date = submitted[:10] if len(submitted) >= 10 else datetime.now().strftime("%Y-%m-%d")
 
     community = st.secrets.get("zenodo", {}).get("community", "randpunkt-journal")
-    publication_type = tmap.get(submission.get("article_type"), "article")
     description = (submission.get("abstract") or "").strip() or "Abstract not available."
 
     zenodo_meta = {
-        "title": submission.get("titulo", "Untitled"), "upload_type": "publication",
-        "publication_type": publication_type, "publication_date": pub_date,
-        "description": description, "creators": authors, "keywords": keywords,
-        "access_right": "open", "license": "cc-by-4.0", "communities": [{"identifier": community}],
+        "title": submission.get("titulo", "Untitled"),
+        "upload_type": "publication",
+        "publication_type": publication_type,
+        "publication_date": pub_date,
+        "description": description,
+        "creators": authors,
+        "keywords": keywords,
+        "access_right": "open",
+        "license": "cc-by-4.0",
+        "communities": [{"identifier": community}],
     }
+
+    # --- Campos específicos según tipo ---
     if publication_type == "article":
         zenodo_meta["journal_title"] = "RandPunkt Journal"
-        if submission.get("volume") is not None: zenodo_meta["journal_volume"] = str(submission["volume"])
-        if submission.get("issue") is not None: zenodo_meta["journal_issue"] = str(submission["issue"])
+        if submission.get("volume") is not None:
+            zenodo_meta["journal_volume"] = str(submission["volume"])
+        if submission.get("issue") is not None:
+            zenodo_meta["journal_issue"] = str(submission["issue"])
+    elif publication_type == "book":
+        # Campos imprint solo si están presentes y no vacíos
+        publisher = (submission.get("publisher") or "").strip() if isinstance(submission.get("publisher"), str) else submission.get("publisher")
+        isbn = (submission.get("isbn") or "").strip() if isinstance(submission.get("isbn"), str) else submission.get("isbn")
+        place = (submission.get("place") or "").strip() if isinstance(submission.get("place"), str) else submission.get("place")
+        if publisher:
+            zenodo_meta["imprint_publisher"] = publisher
+        if isbn:
+            zenodo_meta["imprint_isbn"] = isbn
+        if place:
+            zenodo_meta["imprint_place"] = place
+
     return zenodo_meta
 
 def _current_zenodo_env() -> str:
@@ -1546,7 +1599,8 @@ def tab_articles():
 
                 elif estado == wf.STATE_TODOS_APROBADOS:
                     st.success("🎉 Ready for publication.")
-                    if row["tipo"] == "libro": st.warning("Este ítem es un **libro**. La publicación en Zenodo por la ruta de artículo no aplica.")
+                    if row["tipo"] == "libro":
+                        st.warning("Este ítem es un **libro**. La publicación en Zenodo por la ruta de artículo no aplica. Usa la ruta de libro cuando esté implementada.")
                     elif is_chief:
                         st.markdown("---")
                         st.caption("**Chief only — Publish to Zenodo**")
