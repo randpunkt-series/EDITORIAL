@@ -7,6 +7,13 @@ del coautor. NO gestiona manuscritos, NO publica, NO envía correos.
 Fuente de verdad:
   - PDF: JSON de metadata (versions[-1].pdf), leído por SFTP con fallback de rutas.
   - Registro del coautor: confirmaciones.csv, buscado por EMAIL y ARTÍCULO (no por token).
+
+Cambios v2:
+  - Locks unificados con reviewers.py: directorio .locks/<id>__advance + info.json,
+    max_age_sec=120, sftp.mkdir/rmdir. Compatible con el botón de forzar liberación
+    de reviewers.py.
+  - author_view: título dinámico (Book Approval / Manuscript Approval),
+    ISBN y portada para libros.
 """
 from __future__ import annotations
 
@@ -48,6 +55,7 @@ COLS_VERSIONES = [
 TOKEN_MAX_AGE_SEC = 30 * 86400
 LOCK_TIMEOUT_SEC = 30
 LOCK_RETRY_SEC = 0.5
+LOCK_MAX_AGE = 120  # Igual que reviewers.py
 
 # ============================================================
 # UTILIDADES
@@ -60,6 +68,14 @@ def _normalize_email(e: str) -> str:
 
 def _normalize_id(s: str) -> str:
     return (s or "").strip()
+
+def _is_book_row(art_row, record_aid: str) -> bool:
+    try:
+        if str(art_row.get("tipo", "")).strip().lower() == "libro":
+            return True
+    except Exception:
+        pass
+    return str(record_aid).startswith("BK-")
 
 # ============================================================
 # SFTP
@@ -96,59 +112,102 @@ def _ensure_remote_dir(sftp, path: str):
                 _log_error(f"mkdir {current}", e)
 
 # ============================================================
-# LOCKS (Solo para el auto-avance, no para confirmaciones)
+# LOCKS (unificados con reviewers.py: directorio + info.json)
 # ============================================================
+def _lock_name(article_id: str) -> str:
+    return f"{article_id}__advance"
+
 def _lock_path(name: str) -> str:
     rs = st.secrets["remote_server"]
-    return f"{rs['dir'].rstrip('/')}/.locks/{name}.lock"
+    return f"{rs['dir'].rstrip('/')}/.locks/{name}"
 
-def _acquire_lock(name: str, timeout: int = LOCK_TIMEOUT_SEC) -> bool:
+def _acquire_lock(name: str, timeout: int = LOCK_TIMEOUT_SEC,
+                  max_age_sec: int = LOCK_MAX_AGE) -> str | None:
     try:
         transport, sftp = _sftp_connect()
         lock_dir = _lock_path(name).rsplit("/", 1)[0]
         _ensure_remote_dir(sftp, lock_dir)
         path = _lock_path(name)
         deadline = time.time() + timeout
+
         while time.time() < deadline:
+            # Limpiar locks huérfanos
             try:
-                f = sftp.open(path, "x")
-                f.write(
-                    json.dumps({
-                        "ts": datetime.now().isoformat(timespec="seconds"),
-                        "src": "coauthors",
-                    }).encode("utf-8")
-                )
-                f.close()
+                attr = sftp.stat(path)
+                age = time.time() - attr.st_mtime
+                try:
+                    sftp.stat(f"{path}/info.json")
+                    is_empty = False
+                except IOError:
+                    is_empty = True
+                if age > max_age_sec or (is_empty and age > 5):
+                    try: sftp.remove(f"{path}/info.json")
+                    except IOError: pass
+                    try: sftp.rmdir(path)
+                    except IOError: pass
+            except IOError:
+                pass
+
+            try:
+                sftp.mkdir(path)
+                info = {
+                    "login": "coauthor",
+                    "pid": 0,
+                    "ts": datetime.now().isoformat(timespec="seconds"),
+                }
+                try:
+                    with sftp.open(f"{path}/info.json", "w") as f:
+                        f.write(json.dumps(info).encode("utf-8"))
+                except Exception:
+                    pass
+                sftp.close(); transport.close()
+                return path
+            except IOError as e:
+                msg = str(e).lower()
+                if "exist" in msg or "file exists" in msg:
+                    time.sleep(LOCK_RETRY_SEC)
+                    continue
+                _log_error(f"acquire lock {name}", e)
+                break
+        sftp.close(); transport.close()
+        return None
+    except Exception as e:
+        _log_error(f"acquire lock {name}", e)
+        return None
+
+def _release_lock(name: str, retries: int = 3) -> bool:
+    last_err = None
+    for attempt in range(retries):
+        try:
+            transport, sftp = _sftp_connect()
+            path = _lock_path(name)
+            try: sftp.remove(f"{path}/info.json")
+            except IOError: pass
+            try:
+                sftp.rmdir(path)
                 sftp.close(); transport.close()
                 return True
             except IOError:
-                time.sleep(LOCK_RETRY_SEC)
-        sftp.close(); transport.close()
-        return False
-    except Exception as e:
-        _log_error(f"acquire lock {name}", e)
-        return False
+                sftp.close(); transport.close()
+                return True
+        except Exception as e:
+            last_err = e
+            time.sleep(1 + attempt)
+    if last_err is not None:
+        _log_error(f"release lock {name}", last_err)
+    return False
 
-def _release_lock(name: str):
-    try:
-        transport, sftp = _sftp_connect()
-        path = _lock_path(name)
-        try:
-            sftp.remove(path)
-        except IOError:
-            pass
-        sftp.close(); transport.close()
-    except Exception as e:
-        _log_error(f"release lock {name}", e)
-
-def _break_stale_lock(name: str, max_age_sec: int = 600):
+def _break_stale_lock(name: str, max_age_sec: int = LOCK_MAX_AGE):
     try:
         transport, sftp = _sftp_connect()
         path = _lock_path(name)
         try:
             attr = sftp.stat(path)
             if time.time() - attr.st_mtime > max_age_sec:
-                sftp.remove(path)
+                try: sftp.remove(f"{path}/info.json")
+                except IOError: pass
+                try: sftp.rmdir(path)
+                except IOError: pass
         except IOError:
             pass
         sftp.close(); transport.close()
@@ -199,6 +258,33 @@ def _download_remote_bytes(filename: str, kind: str) -> bytes | None:
         return data
     except Exception as e:
         _log_error(f"download {filename}", e)
+        return None
+
+def _download_cover_bytes(cover_filename: str) -> bytes | None:
+    """Busca la portada en BOOKS/covers y en COVERS."""
+    if not cover_filename:
+        return None
+    try:
+        transport, sftp = _sftp_connect()
+        base = _revista_base()
+        candidates = [
+            f"{base}/BOOKS/covers/{cover_filename}",
+            f"{base}/COVERS/{cover_filename}",
+            f"{base}/BOOKS/COVERS/{cover_filename}",
+        ]
+        for path in candidates:
+            try:
+                sftp.stat(path)
+                with sftp.open(path, "rb") as f:
+                    data = f.read()
+                sftp.close(); transport.close()
+                return data
+            except IOError:
+                continue
+        sftp.close(); transport.close()
+        return None
+    except Exception as e:
+        _log_error(f"download cover {cover_filename}", e)
         return None
 
 # ============================================================
@@ -318,8 +404,9 @@ def validate_token(token):
 # AUTO-AVANCE
 # ============================================================
 def _advance_if_all_approved(article_id: str) -> tuple[bool, str]:
-    _break_stale_lock(article_id)
-    lock_ok = _acquire_lock(article_id)
+    lock_key = _lock_name(article_id)
+    _break_stale_lock(lock_key, max_age_sec=LOCK_MAX_AGE)
+    lock_ok = _acquire_lock(lock_key, timeout=LOCK_TIMEOUT_SEC, max_age_sec=LOCK_MAX_AGE)
     if not lock_ok:
         return False, "Lock ocupado; reintenta en unos segundos."
     try:
@@ -345,17 +432,16 @@ def _advance_if_all_approved(article_id: str) -> tuple[bool, str]:
             return True, "Todos firmaron. Estado → todos_aprobados."
         return False, "No se pudo guardar el estado."
     finally:
-        _release_lock(article_id)
+        _release_lock(lock_key)
 
 # ============================================================
 # AUTHOR VIEW
 # ============================================================
 def author_view(token: str):
-    st.title("✍️ Manuscript Approval")
-
     # 1) Validar token
     data, error = validate_token(token)
     if error:
+        st.title("✍️ Manuscript Approval")
         st.error(error)
         return
 
@@ -364,19 +450,20 @@ def author_view(token: str):
     payload_name = data.get("nombre", "")
 
     if not payload_email or not payload_aid:
+        st.title("✍️ Manuscript Approval")
         st.error("The link is missing required data.")
         return
 
-    # 2) Verificar que el registro existe (Búsqueda por email y artículo)
+    # 2) Verificar que el registro existe (búsqueda por email y artículo)
     df_conf = read_confirmations()
-    
-    # Normalizar las columnas del DataFrame para hacer una búsqueda robusta
+
     df_conf["email_norm"] = df_conf["email"].apply(_normalize_email)
     df_conf["aid_norm"] = df_conf["articulo_id"].apply(_normalize_id)
-    
+
     row = df_conf[(df_conf["email_norm"] == payload_email) & (df_conf["aid_norm"] == payload_aid)]
-    
+
     if row.empty:
+        st.title("✍️ Manuscript Approval")
         st.error(
             "Your record was not found. Please check that you are using the correct link "
             "or contact the editor."
@@ -387,13 +474,17 @@ def author_view(token: str):
     record_aid = _normalize_id(conf_row["articulo_id"])
     record_name = conf_row["nombre"] or payload_name
 
-    # 3) Artículo
+    # 3) Artículo / libro
     df_art = read_articles()
     art_row = df_art[df_art["articulo_id"] == record_aid]
     if art_row.empty:
+        st.title("✍️ Manuscript Approval")
         st.error("The associated manuscript no longer exists.")
         return
     art = art_row.iloc[0]
+
+    is_book = _is_book_row(art, record_aid)
+    st.title("📚 Book Approval" if is_book else "✍️ Manuscript Approval")
 
     st.write(f"Dear **{record_name}**, you have been invited to approve:")
     st.markdown(f"### {art['titulo']}")
@@ -402,10 +493,32 @@ def author_view(token: str):
     _iss = art.get("issue")
     if _vol and _iss:
         st.caption(f"Volume {_vol}, Issue {_iss}")
+    if is_book and art.get("isbn"):
+        st.caption(f"ISBN: {art['isbn']}")
 
-    # 4) PDF de la última versión (con fallback)
-    st.markdown("### Manuscript File")
+    # 4) Portada + PDF de la última versión
     submission_data = get_submission(record_aid)
+
+    # Portada (solo libros)
+    if is_book:
+        cover_name = ""
+        if submission_data:
+            cover_name = submission_data.get("cover") or ""
+        if not cover_name:
+            rc = str(art.get("ruta_cover") or "").strip()
+            if rc:
+                cover_name = rc.rsplit("/", 1)[-1]
+        if cover_name:
+            cover_bytes = _download_cover_bytes(cover_name)
+            if cover_bytes:
+                col_cov, _ = st.columns([1, 3])
+                with col_cov:
+                    try:
+                        st.image(cover_bytes, caption="Book cover")
+                    except Exception:
+                        st.caption(f"Cover: {cover_name}")
+
+    st.markdown("### Manuscript File")
     if not submission_data:
         st.warning("⚠️ Metadata JSON not found. Please contact the editor.")
     else:
@@ -464,9 +577,9 @@ def author_view(token: str):
     df_conf2 = read_confirmations()
     df_conf2["email_norm"] = df_conf2["email"].apply(_normalize_email)
     df_conf2["aid_norm"] = df_conf2["articulo_id"].apply(_normalize_id)
-    
+
     mask2 = (df_conf2["email_norm"] == payload_email) & (df_conf2["aid_norm"] == payload_aid)
-    
+
     if not mask2.any():
         st.error("Your record disappeared while approving. Please contact the editor.")
         return
@@ -486,7 +599,7 @@ def author_view(token: str):
     df_conf3 = read_confirmations()
     df_conf3["email_norm"] = df_conf3["email"].apply(_normalize_email)
     df_conf3["aid_norm"] = df_conf3["articulo_id"].apply(_normalize_id)
-    
+
     mask3 = (df_conf3["email_norm"] == payload_email) & (df_conf3["aid_norm"] == payload_aid)
     if mask3.any():
         df_conf3.loc[mask3, "token"] = ""

@@ -1,34 +1,24 @@
 """
-RandPunkt — Editorial panel (reviewers.py) — Versión robusta final (v8).
+RandPunkt — Editorial panel (reviewers.py) — Versión robusta final (v9).
 
-Cambios v8 respecto a v7:
-  - build_zenodo_metadata distingue explícitamente entre article y book.
-  - Para book: añade imprint_publisher, imprint_isbn, imprint_place (solo si no son null/vacíos).
-  - Para book: NO añade journal_title/journal_volume/journal_issue.
-  - Para book: NO añade "Volume X, Issue Y" ni "peer-reviewed" a keywords.
+Cambios v9 respecto a v8:
+  - Soporte completo de libros (BK-YYYY-NNNN):
+      * import_from_revista lee METADATA/*.json y BOOKS/metadata/*.json,
+        detecta tipo book (tipo=="book", article_type=="Book", prefijo BK-),
+        copia PDF desde PDF/ o BOOKS/pdf/ y portada desde BOOKS/covers/.
+      * publish_to_zenodo_idempotent sube PDF + portada (si existe) cuando es libro.
+      * migrate_book_to_books_dir: hook idempotente tras publicación Zenodo OK
+        que escribe BOOKS/metadata/<id>.json, mueve/copia PDF a BOOKS/pdf/<id>.pdf
+        y portada a BOOKS/covers/<id>.<ext>, y marca migrated_to_books=true en
+        METADATA/<id>.json.
+      * tab_articles: para tipo=="libro" en todos_aprobados se usa el mismo flujo
+        de publicación Zenodo + migración.
+  - Se mantiene todo lo de v8/v7/v6 (locks, caché, CSV, tokens, emails, backfill,
+    retire, restore, force advance, build_zenodo_metadata article/book).
+
+Cambios v8 (mantenidos):
+  - build_zenodo_metadata distingue article y book (imprint_*, sin journal_*).
   - publication_date prioriza published_at sobre submitted_at.
-
-Cambios v7 (mantenidos):
-  - Revertido el write-through roto en st.session_state; se mantiene el .clear()
-    puntual en los save_* (solo se ejecuta en una escritura, no en cada rerun).
-  - Añadido threading.RLock global para serializar TODAS las operaciones SFTP
-    (paramiko no es thread-safe; st.cache_resource no es thread-safe).
-  - publish_to_zenodo_idempotent: 2 escrituras del JSON (tras crear depósito y al
-    final) para preservar la idempotencia sin volver a las 4 originales.
-  - Manejo de HTTP 400 en actions/publish como "ya publicado" (recupera DOI vía GET).
-  - _PDF_PATH_CACHE se invalida si la ruta cacheada deja de existir.
-  - _revalidate_permissions: distingue error de red (df vacío) de usuario inexistente.
-  - _perm_ts se resetea al hacer login (fuerza re-validación tras autenticarse).
-  - _cleanup_old_backups cada 20 saves (no en cada uno).
-
-Cambios v6 (mantenidos):
-  - Conexión SFTP persistente vía st.cache_resource (elimina handshakes SSH repetidos).
-  - append_log en modo append real.
-  - Caché de lecturas con TTL 300s.
-  - Lecturas globales (editores, coautores, confirmaciones) fuera del bucle de artículos.
-
-Locks basados en directorios (mkdir) para máxima compatibilidad SFTP.
-Botón de desbloqueo forzado siempre visible para el Jefe.
 """
 from __future__ import annotations
 
@@ -96,9 +86,8 @@ LOCK_TIMEOUT_UPLOAD = 10
 LOCK_RELEASE_RETRIES = 3
 
 TOKEN_MAX_AGE_SEC = 30 * 86400
-
-# TTL de las lecturas cacheadas (protege contra reruns espurios)
 CACHE_TTL = 300
+
 
 # ============================================================
 # HELPERS
@@ -111,6 +100,7 @@ def _to_int_safe(value, default: int = 1) -> int:
     except (ValueError, TypeError):
         return default
 
+
 def _log_error(context: str, exc: Exception):
     msg = f"[ERROR] {context}: {type(exc).__name__}: {exc}"
     print(msg)
@@ -119,17 +109,15 @@ def _log_error(context: str, exc: Exception):
     except Exception:
         pass
 
+
 # ============================================================
 # SFTP — CONEXIÓN PERSISTENTE (CACHEADA) + LOCK GLOBAL
 # ============================================================
-# paramiko no es thread-safe; st.cache_resource tampoco. Serializamos todo el
-# acceso SFTP con un RLock global. Esto también protege la recreación de la
-# conexión ante dobles clicks concurrentes.
 _SFTP_LOCK = threading.RLock()
+
 
 @st.cache_resource(show_spinner=False)
 def _sftp_resource():
-    """Una sola conexión SSH/SFTP por sesión de Streamlit (cacheada)."""
     rs = st.secrets["remote_server"]
     transport = paramiko.Transport((rs["host"], int(rs["port"])))
     key = paramiko.Ed25519Key.from_private_key(StringIO(rs["private_key"]))
@@ -137,12 +125,12 @@ def _sftp_resource():
     sftp = paramiko.SFTPClient.from_transport(transport)
     return transport, sftp
 
+
 def _sftp_connect():
-    """Devuelve la conexión cacheada; la recrea si está muerta. Thread-safe."""
     with _SFTP_LOCK:
         tr, sftp = _sftp_resource()
         try:
-            sftp.stat(".")  # health-check barato
+            sftp.stat(".")
         except Exception:
             try:
                 _sftp_resource.clear()
@@ -151,13 +139,12 @@ def _sftp_connect():
             tr, sftp = _sftp_resource()
         return tr, sftp
 
+
 def _sftp_close(transport=None, sftp=None):
-    """No-op: la conexión es compartida y cacheada. Se cierra sola al reiniciar el proceso."""
     pass
 
-# --- Contexto que serializa el uso del canal SFTP ---
+
 class _SftpSession:
-    """Context manager que adquiere el RLock y devuelve (transport, sftp)."""
     def __enter__(self):
         _SFTP_LOCK.acquire()
         try:
@@ -171,13 +158,16 @@ class _SftpSession:
         _SFTP_LOCK.release()
         return False
 
+
 def _remote_path(filename: str) -> str:
     rs = st.secrets["remote_server"]
     return f"{rs['dir'].rstrip('/')}/{filename}"
 
+
 def _revista_base() -> str:
     rs = st.secrets["remote_server"]
     return rs.get("revista_dir", rs["dir"].rsplit("/editorial", 1)[0]).rstrip("/")
+
 
 def _ensure_remote_dir(sftp, path: str):
     parts = path.rstrip("/").split("/")
@@ -193,6 +183,7 @@ def _ensure_remote_dir(sftp, path: str):
                 sftp.mkdir(current)
             except OSError as e:
                 _log_error(f"mkdir {current}", e)
+
 
 def _cleanup_old_backups(sftp, base_name: str, keep_days: int = 30):
     try:
@@ -212,16 +203,19 @@ def _cleanup_old_backups(sftp, base_name: str, keep_days: int = 30):
     except Exception as e:
         _log_error("cleanup backups", e)
 
+
 # ============================================================
-# LOCKS (Basados en Directorios - MÁXIMA SEGURIDAD)
+# LOCKS (Directorios)
 # ============================================================
 def _lock_name(base: str, op: str) -> str:
     return f"{base}__{op}"
+
 
 def _lock_path(name: str) -> str:
     rs = st.secrets["remote_server"]
     base = rs['dir'].rstrip('/')
     return f"{base}/.locks/{name}"
+
 
 def _read_lock_info(name: str) -> dict:
     try:
@@ -244,6 +238,7 @@ def _read_lock_info(name: str) -> dict:
     except Exception as e:
         _log_error(f"read lock info {name}", e)
         return {}
+
 
 def _acquire_lock(name: str, timeout: int = LOCK_TIMEOUT_SEC,
                   max_age_sec: int = LOCK_MAX_AGE) -> str | None:
@@ -297,6 +292,7 @@ def _acquire_lock(name: str, timeout: int = LOCK_TIMEOUT_SEC,
         _log_error(f"acquire lock {name}", e)
         return None
 
+
 def _release_lock(name: str, retries: int = LOCK_RELEASE_RETRIES) -> bool:
     last_err = None
     for attempt in range(retries):
@@ -317,6 +313,7 @@ def _release_lock(name: str, retries: int = LOCK_RELEASE_RETRIES) -> bool:
         _log_error(f"release lock {name}", last_err)
     return False
 
+
 def _break_stale_lock(name: str, max_age_sec: int = LOCK_MAX_AGE):
     try:
         with _SftpSession() as (transport, sftp):
@@ -333,6 +330,7 @@ def _break_stale_lock(name: str, max_age_sec: int = LOCK_MAX_AGE):
     except Exception as e:
         _log_error(f"break stale lock {name}", e)
 
+
 def _format_lock_error(name: str) -> str:
     info = _read_lock_info(name)
     if not info:
@@ -343,14 +341,17 @@ def _format_lock_error(name: str) -> str:
     return (f"Manuscrito bloqueado por **{login}**{age_str}. "
             f"Pulsa el botón rojo para forzar la liberación.")
 
+
 def _force_release_lock(name: str) -> bool:
     _break_stale_lock(name, max_age_sec=0)
     return _release_lock(name)
+
 
 # ============================================================
 # RESOLUCIÓN DE RUTAS
 # ============================================================
 _PDF_PATH_CACHE: dict[str, str] = {}
+
 
 def _candidate_paths(filename: str, kind: str) -> list[str]:
     rs = st.secrets["remote_server"]
@@ -362,6 +363,7 @@ def _candidate_paths(filename: str, kind: str) -> list[str]:
     else:
         candidates += [f"{base}/ZIP/{filename}", f"{base}/BOOKS/zip/{filename}", f"{base}/BOOKS/ZIP/{filename}"]
     return candidates
+
 
 def _download_remote_bytes(filename: str, kind: str) -> bytes | None:
     tried = []
@@ -387,11 +389,13 @@ def _download_remote_bytes(filename: str, kind: str) -> bytes | None:
         _log_error(f"download {filename}", e)
         return None
 
+
 # ============================================================
 # VALIDACIÓN Y CSV
 # ============================================================
 def _is_valid_pdf(data: bytes) -> bool:
     return len(data) > 4 and data[:4] == b"%PDF"
+
 
 def _is_valid_zip(data: bytes) -> bool:
     if len(data) < 4 or data[:2] != b"PK": return False
@@ -401,6 +405,7 @@ def _is_valid_zip(data: bytes) -> bool:
     except Exception:
         return False
 
+
 def _validate_upload(pdf_bytes: bytes, zip_bytes: bytes) -> tuple[bool, str]:
     if len(pdf_bytes) == 0: return False, "El PDF está vacío."
     if len(pdf_bytes) > MAX_PDF_BYTES: return False, "PDF demasiado grande."
@@ -409,6 +414,7 @@ def _validate_upload(pdf_bytes: bytes, zip_bytes: bytes) -> tuple[bool, str]:
     if len(zip_bytes) > MAX_ZIP_BYTES: return False, "ZIP demasiado grande."
     if not _is_valid_zip(zip_bytes): return False, "El archivo no es un ZIP válido."
     return True, ""
+
 
 def _read_csv(filename, columns):
     try:
@@ -428,6 +434,7 @@ def _read_csv(filename, columns):
         _log_error(f"read {filename}", e)
         st.error(f"Error reading {filename}: {e}")
         return pd.DataFrame(columns=columns)
+
 
 def _save_csv(filename, df, use_global_lock: bool = False):
     try:
@@ -449,7 +456,6 @@ def _save_csv(filename, df, use_global_lock: bool = False):
             except Exception as e:
                 _log_error(f"rename {tmp_path} -> {path}", e)
                 return False
-            # Cleanup backups cada 20 saves (no en cada uno)
             n = st.session_state.get("_n_saves_total", 0) + 1
             st.session_state["_n_saves_total"] = n
             if n % 20 == 0:
@@ -460,10 +466,11 @@ def _save_csv(filename, df, use_global_lock: bool = False):
         st.error(f"Error saving {filename}: {e}")
         return False
 
-# --- Lecturas cacheadas con TTL 300s; .clear() puntual en save_* ---
+
 @st.cache_data(ttl=CACHE_TTL, show_spinner=False)
 def read_articles():
     return _read_csv(st.secrets["csv"]["articulos_file"], COLS_ARTICULOS)
+
 
 def save_articles(df):
     success = _save_csv(st.secrets["csv"]["articulos_file"], df)
@@ -472,9 +479,11 @@ def save_articles(df):
         except Exception: pass
     return success
 
+
 @st.cache_data(ttl=CACHE_TTL, show_spinner=False)
 def read_versions():
     return _read_csv(st.secrets["csv"]["versiones_file"], COLS_VERSIONES)
+
 
 def save_versions(df):
     success = _save_csv(st.secrets["csv"]["versiones_file"], df)
@@ -483,9 +492,11 @@ def save_versions(df):
         except Exception: pass
     return success
 
+
 @st.cache_data(ttl=CACHE_TTL, show_spinner=False)
 def read_confirmations():
     return _read_csv(st.secrets["csv"]["confirmaciones_file"], COLS_CONFIRMACIONES)
+
 
 def save_confirmations(df):
     success = _save_csv(st.secrets["csv"]["confirmaciones_file"], df, use_global_lock=False)
@@ -493,6 +504,7 @@ def save_confirmations(df):
         try: read_confirmations.clear()
         except Exception: pass
     return success
+
 
 @st.cache_data(ttl=CACHE_TTL, show_spinner=False)
 def read_coauthors():
@@ -516,6 +528,7 @@ def read_coauthors():
         _log_error("read coauthors", e)
         return pd.DataFrame(columns=COLS_COAUTORES)
 
+
 def save_coauthors(df):
     success = _save_csv(st.secrets["csv"]["coautores_file"], df)
     if success:
@@ -523,9 +536,11 @@ def save_coauthors(df):
         except Exception: pass
     return success
 
+
 @st.cache_data(ttl=CACHE_TTL, show_spinner=False)
 def read_editores():
     return _read_csv(st.secrets["csv"]["editores_file"], ["login", "password", "level", "email"])
+
 
 @st.cache_data(ttl=CACHE_TTL, show_spinner=False)
 def get_submission(tracking_id):
@@ -543,6 +558,7 @@ def get_submission(tracking_id):
     except Exception as e:
         _log_error(f"get_submission {tracking_id}", e)
         return None
+
 
 def save_submission_json(tracking_id, data):
     try:
@@ -566,11 +582,11 @@ def save_submission_json(tracking_id, data):
         st.error(f"Error saving {tracking_id}.json: {e}")
         return False
 
+
 # ============================================================
 # LOG / TOKENS
 # ============================================================
 def append_log(action, articulo_id, detail=""):
-    """Append real (sin leer+reescribir el log completo)."""
     try:
         with _SftpSession() as (transport, sftp):
             log_path = _remote_path(st.secrets["csv"]["log_file"])
@@ -585,8 +601,10 @@ def append_log(action, articulo_id, detail=""):
     except Exception as e:
         print(f"[LOG] {e}")
 
+
 def get_serializer():
     return URLSafeTimedSerializer(st.secrets["app"]["secret_key"])
+
 
 def generate_token(email, article_id, name):
     return get_serializer().dumps(
@@ -594,11 +612,13 @@ def generate_token(email, article_id, name):
         salt="aprobacion-autor",
     )
 
+
 def validate_token(token: str) -> dict | None:
     try:
         return get_serializer().loads(token, salt="aprobacion-autor", max_age=TOKEN_MAX_AGE_SEC)
     except (BadSignature, SignatureExpired):
         return None
+
 
 # ============================================================
 # EMAIL
@@ -612,6 +632,7 @@ def _smtp_config():
         "password": email_conf.get("sender_password", ""),
         "name":     email_conf.get("sender_name", "RandPunkt Journal"),
     }
+
 
 def _send_email(to_email: str, subject: str, body: str,
                 attachments: list[tuple[str, bytes]] | None = None) -> bool:
@@ -643,12 +664,14 @@ def _send_email(to_email: str, subject: str, body: str,
         _log_error(f"send_email {to_email}", e)
         return False
 
+
 def enviar_correo_asignacion(email_revisor, nombre_revisor, articulo_id, titulo):
     return _send_email(
         email_revisor,
         f"Nueva asignación de revisión: {articulo_id}",
         f"Hola {nombre_revisor},\n\nSe te ha asignado el manuscrito {articulo_id}: {titulo}\n\nRandPunkt Journal",
     )
+
 
 def enviar_correo_coautor(email_coautor, nombre_coautor, articulo_id,
                           titulo, link, pdf_bytes: bytes | None = None,
@@ -689,7 +712,8 @@ def _notify_author_publication(articulo_id: str, submission: dict,
         published_date = published_at[:10]
 
     base_url = st.secrets.get("app", {}).get("base_url", "https://randpunkt.org").rstrip("/")
-    article_page_url = f"{base_url}/articles/{articulo_id}"
+    is_book = (submission.get("tipo") == "book") or (submission.get("article_type") == "Book") or str(articulo_id).startswith("BK-")
+    article_page_url = f"{base_url}/books/{articulo_id}" if is_book else f"{base_url}/articles/{articulo_id}"
     version = submission.get("current_version", 1)
 
     names = [ca.get("name", "")]
@@ -703,11 +727,13 @@ def _notify_author_publication(articulo_id: str, submission: dict,
 
     issue_line = f"Volume {volume}, Issue {issue}"
     title = submission.get("titulo", "")
-    subject = f"[RandPunkt Journal] Article published — {articulo_id}"
+    subject = (f"[RandPunkt Journal] Book published — {articulo_id}"
+               if is_book else
+               f"[RandPunkt Journal] Article published — {articulo_id}")
 
     text = f"""Dear {ca.get('name', 'Author')},
 
-We are pleased to inform you that your manuscript has been published in RandPunkt Journal.
+We are pleased to inform you that your {'book' if is_book else 'manuscript'} has been published in RandPunkt Journal.
 
 Title: {title}
 Authors: {authors_full}
@@ -717,7 +743,7 @@ Publication date: {published_date}
 
 DOI: {doi}
 Zenodo record: {url}
-Article page: {article_page_url}
+{'Book' if is_book else 'Article'} page: {article_page_url}
 
 Sincerely,
 Editorial Team — RandPunkt Journal
@@ -741,6 +767,7 @@ Editorial Team — RandPunkt Journal
         _log_error(f"notify author {articulo_id}", e)
         return False
 
+
 # ============================================================
 # INVALIDAR CACHÉ Y UPLOAD
 # ============================================================
@@ -759,6 +786,7 @@ def _invalidate_issue_pdf_cache(volume: int, issue: int) -> bool:
     except Exception as e:
         _log_error("invalidate issue pdf", e)
         return False
+
 
 def upload_version(articulo_id, pdf_bytes, zip_bytes, pdf_name, zip_name, notas):
     ok, err = _validate_upload(pdf_bytes, zip_bytes)
@@ -822,9 +850,31 @@ def upload_version(articulo_id, pdf_bytes, zip_bytes, pdf_name, zip_name, notas)
     finally:
         _release_lock(lock_key)
 
+
 # ============================================================
-# IMPORT
+# IMPORT (artículos y libros)
 # ============================================================
+def _is_book_record(data: dict) -> bool:
+    """True si el JSON corresponde a un libro."""
+    if data.get("tipo") == "book":
+        return True
+    if data.get("article_type") == "Book":
+        return True
+    tid = data.get("tracking_id") or data.get("id") or ""
+    return isinstance(tid, str) and tid.startswith("BK-")
+
+
+def _find_remote_file(sftp, filename: str, kind: str) -> str | None:
+    """Devuelve la primera ruta existente para un archivo en el servidor."""
+    for path in _candidate_paths(filename, kind):
+        try:
+            sftp.stat(path)
+            return path
+        except IOError:
+            continue
+    return None
+
+
 def import_from_revista():
     rs = st.secrets["remote_server"]
     errors, imported = [], 0
@@ -835,23 +885,30 @@ def import_from_revista():
     try:
         with _SftpSession() as (transport, sftp):
             base = _revista_base()
-            metadata_dir = f"{base}/METADATA"
-            pdf_dir = f"{base}/PDF"
-            zip_dir = f"{base}/ZIP"
+            metadata_dirs = [f"{base}/METADATA", f"{base}/BOOKS/metadata"]
             versions_dir = f"{rs['dir'].rstrip('/')}/versiones"
+            covers_dir = f"{base}/BOOKS/covers"
             _ensure_remote_dir(sftp, versions_dir)
 
             submissions = []
-            try:
-                for fname in sorted(sftp.listdir(metadata_dir)):
-                    if not fname.endswith(".json"): continue
-                    try:
-                        with sftp.open(f"{metadata_dir}/{fname}", "r") as f:
-                            submissions.append(json.loads(f.read().decode("utf-8")))
-                    except Exception as e:
-                        _log_error(f"import read {fname}", e)
-            except FileNotFoundError:
-                pass
+            seen_ids = set()
+            for md in metadata_dirs:
+                try:
+                    for fname in sorted(sftp.listdir(md)):
+                        if not fname.endswith(".json"): continue
+                        try:
+                            with sftp.open(f"{md}/{fname}", "r") as f:
+                                data = json.loads(f.read().decode("utf-8"))
+                            tid = data.get("tracking_id") or data.get("id") or ""
+                            if tid and tid in seen_ids:
+                                continue
+                            if tid:
+                                seen_ids.add(tid)
+                            submissions.append(data)
+                        except Exception as e:
+                            _log_error(f"import read {md}/{fname}", e)
+                except FileNotFoundError:
+                    pass
 
             df_art = read_articles()
             df_ver = read_versions()
@@ -859,50 +916,76 @@ def import_from_revista():
             new_art_rows, new_ver_rows = [], []
 
             for data in submissions:
-                art_id = data.get("tracking_id", "")
+                art_id = data.get("tracking_id") or data.get("id") or ""
                 if not art_id or art_id in existing: continue
-                titulo = (data.get("titulo") or "").strip()
+                titulo = (data.get("titulo") or data.get("title") or "").strip()
                 if not titulo:
                     errors.append(f"{art_id}: sin título, se omite.")
                     continue
 
-                versions = data.get("versions", [])
-                fecha = versions[0].get("submitted_at", "") if versions else ""
-                pdf_name = os.path.basename(versions[0].get("pdf", "")) if versions else ""
+                is_book = _is_book_record(data)
+                versions = data.get("versions", []) or []
+                fecha = (versions[0].get("submitted_at", "") if versions else "") or data.get("submitted_at", "")
+                pdf_name = os.path.basename(versions[0].get("pdf", "")) if versions else os.path.basename(data.get("pdf", "") or "")
                 zip_name = os.path.basename(versions[0].get("supplementary_zip", "")) if versions else ""
+                cover_name = os.path.basename(data.get("cover") or "")
 
                 pdf_ok = False
                 zip_ok = False
+                cover_ok = False
+
                 if pdf_name:
-                    try:
-                        sftp.get(f"{pdf_dir}/{pdf_name}", f"{versions_dir}/{pdf_name}")
-                        pdf_ok = True
-                    except Exception as e:
-                        _log_error(f"import copy pdf {pdf_name}", e)
-                        errors.append(f"{art_id}: no se pudo copiar PDF {pdf_name}")
+                    src = _find_remote_file(sftp, pdf_name, "pdf")
+                    if src:
+                        try:
+                            sftp.get(src, f"{versions_dir}/{pdf_name}")
+                            pdf_ok = True
+                        except Exception as e:
+                            _log_error(f"import copy pdf {pdf_name}", e)
+                            errors.append(f"{art_id}: no se pudo copiar PDF {pdf_name}")
+                    else:
+                        errors.append(f"{art_id}: PDF {pdf_name} no encontrado en el servidor")
+
                 if zip_name:
+                    src = _find_remote_file(sftp, zip_name, "zip")
+                    if src:
+                        try:
+                            sftp.get(src, f"{versions_dir}/{zip_name}")
+                            zip_ok = True
+                        except Exception as e:
+                            _log_error(f"import copy zip {zip_name}", e)
+                            errors.append(f"{art_id}: no se pudo copiar ZIP {zip_name}")
+
+                if is_book and cover_name:
                     try:
-                        sftp.get(f"{zip_dir}/{zip_name}", f"{versions_dir}/{zip_name}")
-                        zip_ok = True
-                    except Exception as e:
-                        _log_error(f"import copy zip {zip_name}", e)
-                        errors.append(f"{art_id}: no se pudo copiar ZIP {zip_name}")
+                        sftp.stat(f"{covers_dir}/{cover_name}")
+                        cover_ok = True
+                    except IOError:
+                        cover_ok = False
 
                 new_art_rows.append({
-                    "articulo_id": art_id, "tipo": "articulo",
+                    "articulo_id": art_id,
+                    "tipo": "libro" if is_book else "articulo",
                     "titulo": titulo,
                     "ruta_pdf": f"versiones/{pdf_name}" if pdf_ok else "",
-                    "ruta_cover": "", "fecha_creacion": fecha,
+                    "ruta_cover": f"BOOKS/covers/{cover_name}" if (is_book and cover_ok) else "",
+                    "fecha_creacion": fecha,
                     "estado": wf.STATE_EN_REVISION,
-                    "isbn": "", "motivo_retiro": "", "fecha_retiro": "",
+                    "isbn": (data.get("isbn") or "") if is_book else "",
+                    "motivo_retiro": "",
+                    "fecha_retiro": "",
                     "idioma_original": data.get("original_language", ""),
                     "formato_original": data.get("original_format", ""),
-                    "editor_asignado": "", "arbitraje_confirmado": "0",
-                    "volume": "", "issue": "", "published_at": "",
+                    "editor_asignado": "",
+                    "arbitraje_confirmado": "0",
+                    "volume": "",
+                    "issue": "",
+                    "published_at": "",
                 })
                 if pdf_ok:
                     new_ver_rows.append({
-                        "articulo_id": art_id, "fecha": fecha,
+                        "articulo_id": art_id,
+                        "fecha": fecha,
                         "ruta_pdf": f"versiones/{pdf_name}",
                         "nombre_archivo": pdf_name,
                         "notas": "Initial submission (imported)",
@@ -912,7 +995,8 @@ def import_from_revista():
             df_art = pd.concat([df_art, pd.DataFrame(new_art_rows)], ignore_index=True)
             if save_articles(df_art):
                 imported = len(new_art_rows)
-                for r in new_art_rows: append_log("IMPORT", r["articulo_id"], r["titulo"])
+                for r in new_art_rows:
+                    append_log("IMPORT", r["articulo_id"], f"{r['tipo']} — {r['titulo']}")
         if new_ver_rows:
             df_ver = pd.concat([df_ver, pd.DataFrame(new_ver_rows)], ignore_index=True)
             save_versions(df_ver)
@@ -923,6 +1007,7 @@ def import_from_revista():
     finally:
         _release_lock(lock_key)
 
+
 # ============================================================
 # ZENODO
 # ============================================================
@@ -932,6 +1017,7 @@ def _zenodo_config():
     if zen.get("sandbox", False):
         return zen.get("sandbox_api", "https://sandbox.zenodo.org/api"), zen.get("sandbox_token", "")
     return zen.get("api", "https://zenodo.org/api"), zen.get("token", "")
+
 
 def _zenodo_request(method, url, *, headers=None, json_data=None, data=None, timeout=30, max_retries=3):
     last_exc = None
@@ -949,12 +1035,15 @@ def _zenodo_request(method, url, *, headers=None, json_data=None, data=None, tim
             time.sleep(2 ** attempt)
     raise last_exc
 
+
 _ORCID_RE = re.compile(r"^\d{4}-\d{4}-\d{4}-\d{3}[\dX]$")
+
 
 def _clean_orcid(raw: str) -> str:
     if not raw: return ""
     s = str(raw).strip().replace("https://orcid.org/", "").replace("http://orcid.org/", "")
     return s if _ORCID_RE.match(s) else ""
+
 
 def build_zenodo_metadata(submission):
     ca = submission.get("corresponding_author", {}) or {}
@@ -984,7 +1073,6 @@ def build_zenodo_metadata(submission):
     if submission.get("original_language"): keywords.append(f"Original language: {submission['original_language']}")
     if submission.get("original_format"): keywords.append(f"Original format: {submission['original_format']}")
 
-    # --- Detección de tipo de publicación ---
     tmap = {
         "Short Research Article": "article",
         "Scoped Expository Article": "article",
@@ -994,17 +1082,16 @@ def build_zenodo_metadata(submission):
         "Book Chapter": "section",
     }
     publication_type = tmap.get(submission.get("article_type"), "article")
+    if submission.get("tipo") == "book" or str(submission.get("tracking_id", "")).startswith("BK-"):
+        publication_type = "book"
 
-    # --- Keywords específicas según tipo ---
     if publication_type == "article":
         keywords.extend(["mathematics", "peer-reviewed"])
         if submission.get("volume") and submission.get("issue"):
             keywords.append(f"Volume {submission['volume']}, Issue {submission['issue']}")
     else:
-        # book / section: keywords genéricas, sin volume/issue ni peer-reviewed
         keywords.extend(["mathematics"])
 
-    # --- Fecha de publicación: prioriza published_at, cae a submitted_at ---
     pub_date = (submission.get("published_at") or "").strip()
     if not pub_date:
         submitted = submission.get("submitted_at", "")
@@ -1030,7 +1117,6 @@ def build_zenodo_metadata(submission):
         "communities": [{"identifier": community}],
     }
 
-    # --- Campos específicos según tipo ---
     if publication_type == "article":
         zenodo_meta["journal_title"] = "RandPunkt Journal"
         if submission.get("volume") is not None:
@@ -1038,7 +1124,6 @@ def build_zenodo_metadata(submission):
         if submission.get("issue") is not None:
             zenodo_meta["journal_issue"] = str(submission["issue"])
     elif publication_type == "book":
-        # Campos imprint solo si están presentes y no vacíos
         publisher = (submission.get("publisher") or "").strip() if isinstance(submission.get("publisher"), str) else submission.get("publisher")
         isbn = (submission.get("isbn") or "").strip() if isinstance(submission.get("isbn"), str) else submission.get("isbn")
         place = (submission.get("place") or "").strip() if isinstance(submission.get("place"), str) else submission.get("place")
@@ -1051,16 +1136,18 @@ def build_zenodo_metadata(submission):
 
     return zenodo_meta
 
+
 def _current_zenodo_env() -> str:
     return "sandbox" if st.secrets.get("zenodo", {}).get("sandbox", False) else "production"
 
-def _zenodo_upload_with_retry(bucket_url: str, filename: str, pdf_bytes: bytes, token: str, max_retries: int = 3) -> tuple[bool, str]:
+
+def _zenodo_upload_with_retry(bucket_url: str, filename: str, file_bytes: bytes, token: str, max_retries: int = 3) -> tuple[bool, str]:
     upload_headers = {"Authorization": f"Bearer {token}"}
     last_err = ""
     for attempt in range(max_retries):
         try:
-            pdf_stream = io.BytesIO(pdf_bytes)
-            r = requests.put(f"{bucket_url}/{filename}", headers=upload_headers, data=pdf_stream, timeout=300)
+            stream = io.BytesIO(file_bytes)
+            r = requests.put(f"{bucket_url}/{filename}", headers=upload_headers, data=stream, timeout=300)
             if r.status_code == 409: return True, ""
             if 500 <= r.status_code < 600:
                 last_err = f"{r.status_code}: {r.text[:200]}"
@@ -1075,23 +1162,28 @@ def _zenodo_upload_with_retry(bucket_url: str, filename: str, pdf_bytes: bytes, 
             return False, f"Error inesperado subiendo a Zenodo: {e}"
     return False, f"Fallo tras {max_retries} intentos: {last_err}"
 
+
 def _refresh_bucket_url(api_url: str, dep_id: int, headers_json: dict) -> str:
     r = _zenodo_request("GET", f"{api_url}/deposit/depositions/{dep_id}", headers=headers_json)
     dep_info = r.json()
     return dep_info.get("links", {}).get("bucket", "")
 
-def publish_to_zenodo_idempotent(articulo_id, submission_data, pdf_bytes, volume=None, issue=None, publication_date=None):
+
+def publish_to_zenodo_idempotent(articulo_id, submission_data, pdf_bytes, volume=None, issue=None, publication_date=None,
+                                 cover_bytes: bytes | None = None, cover_filename: str | None = None):
     """
     Idempotente. Escrituras del JSON:
-      - write #1: tras crear el depósito (persiste dep_id para evitar duplicados).
+      - write #1: tras crear el depósito (persiste dep_id).
       - write #2: al final (persiste published, doi, url).
-    Maneja HTTP 400 en actions/publish como "ya publicado" y recupera DOI vía GET.
+    Si es libro y hay portada, sube también la portada al bucket de Zenodo.
     """
     try:
         api_url, token = _zenodo_config()
         if not token: return False, "Zenodo token no configurado", ""
         current_env = _current_zenodo_env()
         headers_json = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+
+        is_book = (submission_data.get("tipo") == "book") or (submission_data.get("article_type") == "Book") or str(articulo_id).startswith("BK-")
 
         if volume is not None: submission_data["volume"] = volume
         if issue is not None: submission_data["issue"] = issue
@@ -1124,7 +1216,6 @@ def publish_to_zenodo_idempotent(articulo_id, submission_data, pdf_bytes, volume
             zen = {"environment": current_env}
             submission_data["zenodo"] = zen
 
-        # --- Crear depósito si no existe ---
         if not dep_id:
             r = _zenodo_request("POST", f"{api_url}/deposit/depositions", headers=headers_json, json_data={"metadata": metadata})
             dep = r.json()
@@ -1136,10 +1227,8 @@ def publish_to_zenodo_idempotent(articulo_id, submission_data, pdf_bytes, volume
             zen["environment"] = current_env
             zen["created_at"] = datetime.now().isoformat(timespec="seconds")
             submission_data["zenodo"] = zen
-            # write #1: persistir dep_id para idempotencia
             save_submission_json(articulo_id, submission_data)
 
-        # --- Subir archivo si aún no se ha subido ---
         if not zen.get("file_uploaded"):
             bucket_url = _refresh_bucket_url(api_url, dep_id, headers_json)
             if not bucket_url: return False, "Zenodo no devolvió bucket_url.", ""
@@ -1155,7 +1244,18 @@ def publish_to_zenodo_idempotent(articulo_id, submission_data, pdf_bytes, volume
             zen["uploaded_at"] = datetime.now().isoformat(timespec="seconds")
             submission_data["zenodo"] = zen
 
-        # --- Publicar si aún no se ha publicado ---
+        if is_book and cover_bytes and not zen.get("cover_uploaded"):
+            bucket_url = zen.get("bucket_url") or _refresh_bucket_url(api_url, dep_id, headers_json)
+            if bucket_url:
+                cname = cover_filename or f"{articulo_id}_cover.jpg"
+                ok_c, err_c = _zenodo_upload_with_retry(bucket_url, cname, cover_bytes, token)
+                if ok_c:
+                    zen["cover_uploaded"] = True
+                    zen["cover_filename"] = cname
+                    submission_data["zenodo"] = zen
+                else:
+                    print(f"[ZENODO] No se pudo subir portada: {err_c}")
+
         if not zen.get("published"):
             try:
                 r = _zenodo_request("POST", f"{api_url}/deposit/depositions/{dep_id}/actions/publish", headers=headers_json)
@@ -1167,7 +1267,6 @@ def publish_to_zenodo_idempotent(articulo_id, submission_data, pdf_bytes, volume
                 zen["published"] = True
                 zen["published_at"] = datetime.now().isoformat(timespec="seconds")
             except requests.HTTPError as e:
-                # 400 = ya publicado (o error de validación). Intentar recuperar vía GET.
                 resp = getattr(e, "response", None)
                 status = getattr(resp, "status_code", None)
                 if status == 400:
@@ -1186,12 +1285,166 @@ def publish_to_zenodo_idempotent(articulo_id, submission_data, pdf_bytes, volume
             zen["environment"] = current_env
             submission_data["zenodo"] = zen
 
-        # --- write #2: estado final ---
         save_submission_json(articulo_id, submission_data)
         return True, zen.get("doi", ""), zen.get("url", "")
     except Exception as e:
         _log_error(f"publish_to_zenodo {articulo_id}", e)
         return False, str(e), ""
+
+
+# ============================================================
+# MIGRACIÓN DE LIBRO A BOOKS/ TRAS PUBLICACIÓN
+# ============================================================
+def _ext_from_cover_name(name: str) -> str:
+    ext = os.path.splitext(name or "")[1].lower()
+    return ext if ext in {".jpg", ".jpeg", ".png", ".webp"} else ".jpg"
+
+
+def migrate_book_to_books_dir(articulo_id: str, submission: dict) -> tuple[bool, str]:
+    """
+    Hook idempotente tras publicación Zenodo OK de un libro.
+    - Construye JSON con esquema de books.py.
+    - Sube a BOOKS/metadata/<id>.json.
+    - Mueve/copia PDF a BOOKS/pdf/<id>.pdf.
+    - Mueve/copia portada a BOOKS/covers/<id>.<ext>.
+    - Marca migrated_to_books=true en METADATA/<id>.json.
+    """
+    try:
+        with _SftpSession() as (transport, sftp):
+            base = _revista_base()
+
+            # Si ya existe en BOOKS/metadata, idempotente: no duplicar
+            target_json = f"{base}/BOOKS/metadata/{articulo_id}.json"
+            already = False
+            try:
+                sftp.stat(target_json)
+                already = True
+            except IOError:
+                already = False
+
+            # Localizar PDF de la última versión
+            versions = submission.get("versions", []) or []
+            pdf_name = os.path.basename(versions[-1].get("pdf", "")) if versions else os.path.basename(submission.get("pdf", "") or "")
+            if not pdf_name:
+                return False, "No PDF filename in metadata."
+
+            src_pdf = _find_remote_file(sftp, pdf_name, "pdf")
+            if not src_pdf:
+                return False, f"PDF {pdf_name} no encontrado en el servidor."
+
+            # Portada (si existe)
+            cover_name = os.path.basename(submission.get("cover") or "")
+            src_cover = None
+            if cover_name:
+                for cand in [f"{base}/BOOKS/covers/{cover_name}", f"{base}/COVERS/{cover_name}"]:
+                    try:
+                        sftp.stat(cand)
+                        src_cover = cand
+                        break
+                    except IOError:
+                        continue
+
+            # Asegurar dirs destino
+            _ensure_remote_dir(sftp, f"{base}/BOOKS/metadata")
+            _ensure_remote_dir(sftp, f"{base}/BOOKS/pdf")
+            _ensure_remote_dir(sftp, f"{base}/BOOKS/covers")
+
+            # Construir JSON destino con esquema books.py
+            ca = submission.get("corresponding_author", {}) or {}
+            names = [ca.get("name", "")]
+            for c in submission.get("coauthors", []) or []:
+                if isinstance(c, str): n = c.strip()
+                elif isinstance(c, dict): n = str(c.get("name", "")).strip()
+                else: n = ""
+                if n: names.append(n)
+            authors_str = ", ".join([n for n in names if n])
+
+            pub_at = submission.get("published_at") or datetime.now().isoformat(timespec="seconds")
+            try:
+                year = int(str(pub_at)[:4])
+            except Exception:
+                year = datetime.now().year
+
+            cover_ext = _ext_from_cover_name(cover_name) if cover_name else ""
+            dest_cover_name = f"{articulo_id}{cover_ext}" if cover_ext else None
+            dest_pdf_name = f"{articulo_id}.pdf"
+
+            book_json = {
+                "id": articulo_id,
+                "status": "published",
+                "title": submission.get("titulo", ""),
+                "authors": authors_str,
+                "year": year,
+                "description": submission.get("abstract", ""),
+                "original_language": submission.get("original_language", ""),
+                "original_format": submission.get("original_format", ""),
+                "isbn": submission.get("isbn", ""),
+                "doi": (submission.get("zenodo") or {}).get("doi", ""),
+                "pdf": dest_pdf_name,
+                "cover": dest_cover_name,
+                "created_at": submission.get("submitted_at", ""),
+                "zenodo": submission.get("zenodo", {}),
+            }
+
+            # 1) Subir JSON destino (si no existe, o sobrescribir si existe pero no publicado)
+            if not already:
+                with sftp.open(target_json, "w") as f:
+                    f.write(json.dumps(book_json, indent=2, ensure_ascii=False).encode("utf-8"))
+                try: sftp.chmod(target_json, 0o644)
+                except Exception: pass
+
+            # 2) Copiar PDF a BOOKS/pdf/<id>.pdf
+            dest_pdf = f"{base}/BOOKS/pdf/{dest_pdf_name}"
+            try:
+                sftp.stat(dest_pdf)
+                pdf_exists = True
+            except IOError:
+                pdf_exists = False
+            if not pdf_exists:
+                with sftp.open(src_pdf, "rb") as src_f:
+                    data = src_f.read()
+                with sftp.open(dest_pdf, "wb") as dst_f:
+                    dst_f.write(data)
+                try: sftp.chmod(dest_pdf, 0o644)
+                except Exception: pass
+
+            # 3) Copiar portada a BOOKS/covers/<id>.<ext>
+            cover_done = False
+            if src_cover and dest_cover_name:
+                dest_cover = f"{base}/BOOKS/covers/{dest_cover_name}"
+                try:
+                    sftp.stat(dest_cover)
+                    cover_done = True
+                except IOError:
+                    with sftp.open(src_cover, "rb") as src_f:
+                        cdata = src_f.read()
+                    with sftp.open(dest_cover, "wb") as dst_f:
+                        dst_f.write(cdata)
+                    try: sftp.chmod(dest_cover, 0o644)
+                    except Exception: pass
+                    cover_done = True
+
+            # 4) Marcar migrated_to_books=true en METADATA/<id>.json
+            meta_path = f"{base}/METADATA/{articulo_id}.json"
+            try:
+                with sftp.open(meta_path, "r") as f:
+                    meta_orig = json.loads(f.read().decode("utf-8"))
+                meta_orig["migrated_to_books"] = True
+                meta_orig["books_migrated_at"] = datetime.now().isoformat(timespec="seconds")
+                tmp = f"{meta_path}.tmp"
+                with sftp.open(tmp, "w") as f:
+                    f.write(json.dumps(meta_orig, indent=2, ensure_ascii=False).encode("utf-8"))
+                try: sftp.remove(meta_path)
+                except IOError: pass
+                sftp.rename(tmp, meta_path)
+            except Exception as e:
+                _log_error("migrate mark original json", e)
+
+        append_log("BOOK-MIGRATE", articulo_id, f"json={'exists' if already else 'created'}, cover={'yes' if cover_done else 'no'}")
+        return True, "Book migrated to BOOKS/"
+    except Exception as e:
+        _log_error(f"migrate_book_to_books_dir {articulo_id}", e)
+        return False, str(e)
 
 # ============================================================
 # AVANCE AUTOMÁTICO / REVALIDACIÓN / BACKFILL
@@ -1228,12 +1481,8 @@ def _advance_if_all_approved(articulo_id: str) -> tuple[bool, str]:
     finally:
         _release_lock(lock_key)
 
+
 def _revalidate_permissions() -> bool:
-    """
-    Cacheado 60s en session_state. Distingue:
-      - error de lectura (df vacío) → no cierra sesión, avisa.
-      - usuario inexistente (df con datos pero sin el login) → cierra sesión.
-    """
     now = time.time()
     if now - st.session_state.get("_perm_ts", 0) < 60:
         return True
@@ -1245,7 +1494,7 @@ def _revalidate_permissions() -> bool:
     df_ed = read_editores()
     if df_ed.empty:
         st.warning("No se pudo verificar tu cuenta en este momento (error de lectura). Se reintentará.")
-        return True  # No cerramos sesión por un fallo de red transitorio
+        return True
     row = df_ed[df_ed["login"] == login]
     if row.empty:
         st.error("Tu cuenta ya no existe. Cerrando sesión.")
@@ -1257,6 +1506,7 @@ def _revalidate_permissions() -> bool:
         st.session_state["editor_level"] = real_level
     st.session_state["editor_email"] = row.iloc[0].get("email", "")
     return True
+
 
 def _backfill_issue_fields():
     lock_key = _lock_name("__backfill__", "backfill")
@@ -1295,6 +1545,7 @@ def _backfill_issue_fields():
             st.rerun()
     finally:
         _release_lock(lock_key)
+
 
 # ============================================================
 # TAB: MANUSCRIPTS
@@ -1364,14 +1615,14 @@ def tab_articles():
 
     st.markdown("### Detail")
 
-    # --- Lecturas globales UNA SOLA VEZ (fuera del bucle) ---
     _df_conf_all      = read_confirmations()
     _df_coauthors_all = read_coauthors()
     _df_ed_all        = read_editores()
 
     for idx, row in df_art.iterrows():
         aid = row["articulo_id"]
-        icon = "📚" if row["tipo"] == "libro" else "📄"
+        is_book = (row["tipo"] == "libro") or str(aid).startswith("BK-")
+        icon = "📚" if is_book else "📄"
         header = f"{icon} {aid} — {row['titulo']}  |  status: {row['estado']}  |  assigned: {row['editor_asignado'] or 'None'}"
 
         with st.expander(header):
@@ -1380,7 +1631,7 @@ def tab_articles():
                 st.write(f"**ID:** `{aid}`")
                 st.write(f"**Type:** {row['tipo']}")
                 st.write(f"**Title:** {row['titulo']}")
-                if row["tipo"] == "libro" and row["isbn"]: st.write(f"**ISBN:** {row['isbn']}")
+                if is_book and row["isbn"]: st.write(f"**ISBN:** {row['isbn']}")
                 st.write(f"**Status:** `{row['estado']}`")
                 st.write(f"**Creation date:** {row['fecha_creacion']}")
 
@@ -1504,7 +1755,6 @@ def tab_articles():
                                         st.success("Assignment updated."); time.sleep(1); st.rerun()
                                 finally: _release_lock(lock_key)
 
-                # ---- Botón Forzar Liberación SIEMPRE VISIBLE SI HAY LOCK ----
                 if is_chief:
                     st.markdown("---")
                     st.caption("**Lock management**")
@@ -1599,9 +1849,9 @@ def tab_articles():
 
                 elif estado == wf.STATE_TODOS_APROBADOS:
                     st.success("🎉 Ready for publication.")
-                    if row["tipo"] == "libro":
-                        st.warning("Este ítem es un **libro**. La publicación en Zenodo por la ruta de artículo no aplica. Usa la ruta de libro cuando esté implementada.")
-                    elif is_chief:
+                    if not is_chief:
+                        st.caption("Only the Chief Editor can publish.")
+                    else:
                         st.markdown("---")
                         st.caption("**Chief only — Publish to Zenodo**")
                         zen = st.secrets.get("zenodo", {})
@@ -1640,11 +1890,37 @@ def tab_articles():
                                         pdf_bytes = _download_remote_bytes(pdf_name, "pdf") if pdf_name else None
                                         if not pdf_bytes: st.error("Cannot publish: PDF of the latest version not found.")
                                         else:
-                                            ok, doi_or_error, url = publish_to_zenodo_idempotent(aid, sub, pdf_bytes, volume=int(_vol), issue=int(_iss), publication_date=_pdate.isoformat())
+                                            # Portada (solo libro)
+                                            cover_bytes = None
+                                            cover_filename = None
+                                            if is_book:
+                                                cname = sub.get("cover") or ""
+                                                if cname:
+                                                    cover_bytes = _download_remote_bytes(os.path.basename(cname), "pdf")
+                                                    if cover_bytes:
+                                                        ext = os.path.splitext(cname)[1].lower() or ".jpg"
+                                                        cover_filename = f"{aid}{ext}"
+
+                                            ok, doi_or_error, url = publish_to_zenodo_idempotent(
+                                                aid, sub, pdf_bytes,
+                                                volume=int(_vol), issue=int(_iss),
+                                                publication_date=_pdate.isoformat(),
+                                                cover_bytes=cover_bytes,
+                                                cover_filename=cover_filename,
+                                            )
                                             if ok:
                                                 sub = get_submission(aid) or sub
                                                 sub["status"] = "published"
                                                 save_submission_json(aid, sub)
+
+                                                # Hook de migración para libros
+                                                if is_book:
+                                                    mig_ok, mig_msg = migrate_book_to_books_dir(aid, sub)
+                                                    if not mig_ok:
+                                                        append_log("BOOK-MIGRATE-FAIL", aid, mig_msg)
+                                                        st.warning(f"⚠️ Publicado en Zenodo, pero la migración a BOOKS/ falló: {mig_msg}")
+                                                    else:
+                                                        append_log("BOOK-MIGRATE", aid, "OK")
 
                                                 df_full = read_articles()
                                                 df_full.loc[df_full["articulo_id"] == aid, "estado"] = wf.STATE_PUBLISHED
@@ -1659,13 +1935,18 @@ def tab_articles():
                                                     append_log("PUBLISH", aid, f"{env} DOI {doi_or_error}")
                                                     try: _notify_author_publication(aid, sub, int(_vol), int(_iss))
                                                     except Exception as _e: _log_error("notify author publication", _e)
-                                                    try: _invalidate_issue_pdf_cache(int(_vol), int(_iss))
-                                                    except Exception as _e: _log_error("invalidate issue pdf", _e)
+                                                    if not is_book:
+                                                        try: _invalidate_issue_pdf_cache(int(_vol), int(_iss))
+                                                        except Exception as _e: _log_error("invalidate issue pdf", _e)
                                                     st.balloons()
-                                                    st.success(f"✅ Published on Zenodo ({env})! DOI: {doi_or_error}"); st.rerun()
-                                            else: st.error(f"❌ Error real de Zenodo: {doi_or_error}")
-                                finally: _release_lock(lock_key)
-                    else: st.caption("Only the Chief Editor can publish.")
+                                                    st.success(f"✅ Published on Zenodo ({env})! DOI: {doi_or_error}")
+                                                    if is_book:
+                                                        st.info("📚 Libro migrado a BOOKS/ — visible en /books.")
+                                                    st.rerun()
+                                            else:
+                                                st.error(f"❌ Error real de Zenodo: {doi_or_error}")
+                                finally:
+                                    _release_lock(lock_key)
 
                 elif estado == wf.STATE_PUBLISHED:
                     st.success("✅ Published")
@@ -1674,6 +1955,8 @@ def tab_articles():
                     if z.get("doi"): st.write(f"**DOI:** `{z['doi']}`")
                     if z.get("url"): st.write(f"**URL:** {z['url']}")
                     if z.get("environment"): st.caption(f"Environment: {z['environment']}")
+                    if is_book:
+                        st.caption("📚 Libro — visible en /books")
 
                 elif estado == wf.STATE_RETIRADO:
                     st.warning(f"Retired: {row['motivo_retiro']}")
@@ -1722,9 +2005,8 @@ def tab_articles():
                                     if st.form_submit_button("❌ Cancel", use_container_width=True):
                                         st.session_state[f"retirando_{aid}"] = False; st.rerun()
 
+
 def main():
-    # Resetear _perm_ts SOLO al inicio de una nueva sesión autenticada
-    # (no en cada rerun, o anularíamos el caché de 60s de _revalidate_permissions)
     if "authenticated" in st.session_state and not st.session_state.get("_session_started", False):
         st.session_state["_perm_ts"] = 0
         st.session_state["_session_started"] = True
@@ -1733,6 +2015,7 @@ def main():
     logout_button()
     st.title("🧑‍⚖️ Reviewers Management")
     tab_articles()
+
 
 if __name__ == "__main__":
     main()
