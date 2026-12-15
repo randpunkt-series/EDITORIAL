@@ -1,22 +1,22 @@
 """
-RandPunkt — Editorial panel (reviewers.py) — Versión robusta final (v10).
+RandPunkt — Editorial panel (reviewers.py) — Versión robusta final (v11).
 
-Cambios v10 respecto a v9:
-  - BUGFIX CRÍTICO: save_submission_json SIEMPRE escribe en METADATA/<id>.json
-    (para RP- y BK-). Antes escribía en BOOKS/metadata/ para BK-, lo que
-    contaminaba el flujo editorial y rompía la migración.
-  - BUGFIX CRÍTICO: migrate_book_to_books_dir lee METADATA/<id>.json como fuente,
-    SOBRESCRIBE BOOKS/metadata/<id>.json, SOBRESCRIBE BOOKS/pdf/<id>.pdf y
-    BOOKS/covers/<id>.<ext> si hay, y marca migrated_to_books=true en
-    METADATA/<id>.json. Idempotente de verdad (reintentos no duplican).
-  - BUGFIX: import_from_revista lee SOLO METADATA/ (no BOOKS/metadata/), para
-    que los libros ya migrados no se re-importen al panel.
-  - BUGFIX: en tab_articles, tras publicar un libro, se actualiza sub (de
-    METADATA/) con status=published y se guarda en METADATA/, y luego
-    migrate_book_to_books_dir copia ese JSON a BOOKS/metadata/.
-  - Se mantiene todo lo de v9/v8/v7/v6 (locks, caché, CSV, tokens, emails,
-    backfill, retire, restore, force advance, build_zenodo_metadata article/book,
-    Zenodo con portada, etc.).
+Cambios v11 respecto a v10:
+  - FIX CRÍTICO: se añade User-Agent personalizado en TODAS las peticiones a Zenodo
+    (crear depósito, subir archivo, publicar, etc.). Zenodo bloquea con 403 el
+    User-Agent por defecto de python-requests. Con "RandPunkt-Editorial/1.0 ..."
+    pasa el filtro WAF.
+  - FIX: descarga de portada de libro usa kind="cover" (busca en BOOKS/covers y
+    COVERS), no kind="pdf".
+  - FIX: si existe un depósito huérfano (dep_id sin file_uploaded ni published)
+    se intenta reutilizar en lugar de hacer DELETE. Si el DELETE falla por 403,
+    se aborta con mensaje claro en vez de fallar silenciosamente y luego dar 403
+    en el POST de creación.
+  - FIX: errores 401/403 en POST de creación de depósito se reportan con mensaje
+    específico sobre scopes del token.
+  - Se mantiene todo lo de v10 (METADATA como fuente de verdad, migración a
+    BOOKS/, locks, caché, CSV, tokens, emails, backfill, retire, restore,
+    force advance, build_zenodo_metadata article/book, Zenodo con portada, etc.).
 """
 from __future__ import annotations
 
@@ -85,6 +85,9 @@ LOCK_RELEASE_RETRIES = 3
 
 TOKEN_MAX_AGE_SEC = 30 * 86400
 CACHE_TTL = 300
+
+# User-Agent personalizado para Zenodo (evita 403 por WAF)
+ZENODO_USER_AGENT = "RandPunkt-Editorial/1.0 (+https://randpunkt.org; support@randpunkt.org)"
 
 
 # ============================================================
@@ -358,8 +361,10 @@ def _candidate_paths(filename: str, kind: str) -> list[str]:
     candidates = [f"{editorial}/versiones/{filename}"]
     if kind == "pdf":
         candidates += [f"{base}/PDF/{filename}", f"{base}/BOOKS/pdf/{filename}", f"{base}/BOOKS/PDF/{filename}"]
-    else:
+    elif kind == "zip":
         candidates += [f"{base}/ZIP/{filename}", f"{base}/BOOKS/zip/{filename}", f"{base}/BOOKS/ZIP/{filename}"]
+    elif kind == "cover":
+        candidates += [f"{base}/BOOKS/covers/{filename}", f"{base}/COVERS/{filename}", f"{base}/BOOKS/COVERS/{filename}"]
     return candidates
 
 
@@ -1009,11 +1014,20 @@ def _zenodo_config():
 
 
 def _zenodo_request(method, url, *, headers=None, json_data=None, data=None, timeout=30, max_retries=3):
+    """
+    Petición HTTP a Zenodo con User-Agent personalizado (evita 403 del WAF).
+    Reintenta en 5xx, ConnectionError y Timeout. Propaga HTTPError 4xx.
+    """
+    base_headers = {"User-Agent": ZENODO_USER_AGENT}
+    if headers:
+        base_headers.update(headers)
+
     last_exc = None
     for attempt in range(max_retries):
         try:
-            r = requests.request(method, url, headers=headers, json=json_data, data=data, timeout=timeout)
-            if 500 <= r.status_code < 600: raise requests.HTTPError(f"{r.status_code}: {r.text}")
+            r = requests.request(method, url, headers=base_headers, json=json_data, data=data, timeout=timeout)
+            if 500 <= r.status_code < 600:
+                raise requests.HTTPError(f"{r.status_code}: {r.text[:300]}")
             r.raise_for_status()
             return r
         except (requests.ConnectionError, requests.Timeout) as e:
@@ -1021,6 +1035,10 @@ def _zenodo_request(method, url, *, headers=None, json_data=None, data=None, tim
             time.sleep(2 ** attempt)
         except requests.HTTPError as e:
             last_exc = e
+            # Reintentar solo en 5xx; en 4xx fallar rápido
+            status = getattr(getattr(e, "response", None), "status_code", None)
+            if status is not None and 400 <= status < 500:
+                raise
             time.sleep(2 ** attempt)
     raise last_exc
 
@@ -1131,7 +1149,10 @@ def _current_zenodo_env() -> str:
 
 
 def _zenodo_upload_with_retry(bucket_url: str, filename: str, file_bytes: bytes, token: str, max_retries: int = 3) -> tuple[bool, str]:
-    upload_headers = {"Authorization": f"Bearer {token}"}
+    upload_headers = {
+        "Authorization": f"Bearer {token}",
+        "User-Agent": ZENODO_USER_AGENT,
+    }
     last_err = ""
     for attempt in range(max_retries):
         try:
@@ -1142,7 +1163,8 @@ def _zenodo_upload_with_retry(bucket_url: str, filename: str, file_bytes: bytes,
                 last_err = f"{r.status_code}: {r.text[:200]}"
                 time.sleep(2 ** attempt)
                 continue
-            if r.status_code >= 400: return False, f"Error subiendo archivo a Zenodo ({r.status_code}): {r.text[:300]}"
+            if r.status_code >= 400:
+                return False, f"Error subiendo archivo a Zenodo ({r.status_code}): {r.text[:300]}"
             return True, ""
         except (requests.ConnectionError, requests.Timeout) as e:
             last_err = str(e)
@@ -1170,7 +1192,11 @@ def publish_to_zenodo_idempotent(articulo_id, submission_data, pdf_bytes, volume
         api_url, token = _zenodo_config()
         if not token: return False, "Zenodo token no configurado", ""
         current_env = _current_zenodo_env()
-        headers_json = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+        headers_json = {
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "User-Agent": ZENODO_USER_AGENT,
+        }
 
         is_book = (submission_data.get("tipo") == "book") or (submission_data.get("article_type") == "Book") or str(articulo_id).startswith("BK-")
 
@@ -1200,14 +1226,35 @@ def publish_to_zenodo_idempotent(articulo_id, submission_data, pdf_bytes, volume
             submission_data["zenodo"] = zen
 
         if dep_id and not zen.get("published") and not zen.get("file_uploaded"):
-            try: _zenodo_request("DELETE", f"{api_url}/deposit/depositions/{dep_id}", headers=headers_json)
-            except Exception: pass
-            dep_id = None
-            zen = {"environment": current_env}
-            submission_data["zenodo"] = zen
+            # Intentar reutilizar el depósito huérfano en lugar de borrarlo.
+            # Si el DELETE falla por 403 (token sin deposit:actions), abortar con mensaje claro.
+            try:
+                _zenodo_request("DELETE", f"{api_url}/deposit/depositions/{dep_id}", headers=headers_json)
+                dep_id = None
+                zen = {"environment": current_env}
+                submission_data["zenodo"] = zen
+            except requests.HTTPError as e:
+                status = getattr(getattr(e, "response", None), "status_code", None)
+                if status in (401, 403):
+                    return False, (
+                        f"El token de Zenodo no tiene permiso para borrar el depósito huérfano {dep_id} "
+                        f"(scope deposit:actions). Regenera el token con deposit:write + deposit:actions, "
+                        f"o borra manualmente el depósito {dep_id} en Zenodo y reintenta."
+                    ), ""
+                # Otros errores: reutilizar dep_id
+                append_log("ZENODO-DELETE-FAIL", articulo_id, f"dep {dep_id} no borrado: {e}; se reutiliza.")
 
         if not dep_id:
-            r = _zenodo_request("POST", f"{api_url}/deposit/depositions", headers=headers_json, json_data={"metadata": metadata})
+            try:
+                r = _zenodo_request("POST", f"{api_url}/deposit/depositions", headers=headers_json, json_data={"metadata": metadata})
+            except requests.HTTPError as e:
+                status = getattr(getattr(e, "response", None), "status_code", None)
+                if status in (401, 403):
+                    return False, (
+                        f"Zenodo rechazó la creación del depósito ({status}). "
+                        f"Verifica que el token tenga los scopes deposit:write y deposit:actions."
+                    ), ""
+                raise
             dep = r.json()
             if "id" not in dep or "links" not in dep:
                 return False, f"Respuesta inesperada de Zenodo: {str(dep)[:200]}", ""
@@ -1877,7 +1924,8 @@ def tab_articles():
                                             if is_book:
                                                 cname = sub.get("cover") or ""
                                                 if cname:
-                                                    cover_bytes = _download_remote_bytes(os.path.basename(cname), "pdf")
+                                                    # FIX: descargar portada con kind="cover"
+                                                    cover_bytes = _download_remote_bytes(os.path.basename(cname), "cover")
                                                     if cover_bytes:
                                                         ext = os.path.splitext(cname)[1].lower() or ".jpg"
                                                         cover_filename = f"{aid}{ext}"
