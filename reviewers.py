@@ -1,24 +1,22 @@
 """
-RandPunkt — Editorial panel (reviewers.py) — Versión robusta final (v9).
+RandPunkt — Editorial panel (reviewers.py) — Versión robusta final (v10).
 
-Cambios v9 respecto a v8:
-  - Soporte completo de libros (BK-YYYY-NNNN):
-      * import_from_revista lee METADATA/*.json y BOOKS/metadata/*.json,
-        detecta tipo book (tipo=="book", article_type=="Book", prefijo BK-),
-        copia PDF desde PDF/ o BOOKS/pdf/ y portada desde BOOKS/covers/.
-      * publish_to_zenodo_idempotent sube PDF + portada (si existe) cuando es libro.
-      * migrate_book_to_books_dir: hook idempotente tras publicación Zenodo OK
-        que escribe BOOKS/metadata/<id>.json, mueve/copia PDF a BOOKS/pdf/<id>.pdf
-        y portada a BOOKS/covers/<id>.<ext>, y marca migrated_to_books=true en
-        METADATA/<id>.json.
-      * tab_articles: para tipo=="libro" en todos_aprobados se usa el mismo flujo
-        de publicación Zenodo + migración.
-  - Se mantiene todo lo de v8/v7/v6 (locks, caché, CSV, tokens, emails, backfill,
-    retire, restore, force advance, build_zenodo_metadata article/book).
-
-Cambios v8 (mantenidos):
-  - build_zenodo_metadata distingue article y book (imprint_*, sin journal_*).
-  - publication_date prioriza published_at sobre submitted_at.
+Cambios v10 respecto a v9:
+  - BUGFIX CRÍTICO: save_submission_json SIEMPRE escribe en METADATA/<id>.json
+    (para RP- y BK-). Antes escribía en BOOKS/metadata/ para BK-, lo que
+    contaminaba el flujo editorial y rompía la migración.
+  - BUGFIX CRÍTICO: migrate_book_to_books_dir lee METADATA/<id>.json como fuente,
+    SOBRESCRIBE BOOKS/metadata/<id>.json, SOBRESCRIBE BOOKS/pdf/<id>.pdf y
+    BOOKS/covers/<id>.<ext> si hay, y marca migrated_to_books=true en
+    METADATA/<id>.json. Idempotente de verdad (reintentos no duplican).
+  - BUGFIX: import_from_revista lee SOLO METADATA/ (no BOOKS/metadata/), para
+    que los libros ya migrados no se re-importen al panel.
+  - BUGFIX: en tab_articles, tras publicar un libro, se actualiza sub (de
+    METADATA/) con status=published y se guarda en METADATA/, y luego
+    migrate_book_to_books_dir copia ese JSON a BOOKS/metadata/.
+  - Se mantiene todo lo de v9/v8/v7/v6 (locks, caché, CSV, tokens, emails,
+    backfill, retire, restore, force advance, build_zenodo_metadata article/book,
+    Zenodo con portada, etc.).
 """
 from __future__ import annotations
 
@@ -547,6 +545,7 @@ def get_submission(tracking_id):
     try:
         with _SftpSession() as (transport, sftp):
             base = _revista_base()
+            # Lectura: METADATA primero, luego BOOKS/metadata (libros ya migrados)
             for sub in [f"{base}/METADATA", f"{base}/BOOKS/metadata"]:
                 try:
                     with sftp.open(f"{sub}/{tracking_id}.json", "r") as f:
@@ -561,13 +560,11 @@ def get_submission(tracking_id):
 
 
 def save_submission_json(tracking_id, data):
+    """SIEMPRE escribe en METADATA/<id>.json (flujo editorial)."""
     try:
         with _SftpSession() as (transport, sftp):
             base = _revista_base()
-            if tracking_id.startswith("BK-"):
-                json_path = f"{base}/BOOKS/metadata/{tracking_id}.json"
-            else:
-                json_path = f"{base}/METADATA/{tracking_id}.json"
+            json_path = f"{base}/METADATA/{tracking_id}.json"
             tmp = f"{json_path}.tmp"
             with sftp.open(tmp, "w") as f:
                 f.write(json.dumps(data, indent=2).encode("utf-8"))
@@ -690,6 +687,7 @@ def enviar_correo_coautor(email_coautor, nombre_coautor, articulo_id,
         f"Adjuntamos el PDF. Confirma tu aprobación aquí:\n\n{link}\n\nRandPunkt Journal",
         attachments=attachments,
     )
+
 
 # ============================================================
 # NOTIFICACIÓN AL AUTOR
@@ -852,10 +850,9 @@ def upload_version(articulo_id, pdf_bytes, zip_bytes, pdf_name, zip_name, notas)
 
 
 # ============================================================
-# IMPORT (artículos y libros)
+# IMPORT (solo METADATA/, artículos y libros)
 # ============================================================
 def _is_book_record(data: dict) -> bool:
-    """True si el JSON corresponde a un libro."""
     if data.get("tipo") == "book":
         return True
     if data.get("article_type") == "Book":
@@ -865,7 +862,6 @@ def _is_book_record(data: dict) -> bool:
 
 
 def _find_remote_file(sftp, filename: str, kind: str) -> str | None:
-    """Devuelve la primera ruta existente para un archivo en el servidor."""
     for path in _candidate_paths(filename, kind):
         try:
             sftp.stat(path)
@@ -885,30 +881,23 @@ def import_from_revista():
     try:
         with _SftpSession() as (transport, sftp):
             base = _revista_base()
-            metadata_dirs = [f"{base}/METADATA", f"{base}/BOOKS/metadata"]
+            metadata_dir = f"{base}/METADATA"
             versions_dir = f"{rs['dir'].rstrip('/')}/versiones"
             covers_dir = f"{base}/BOOKS/covers"
             _ensure_remote_dir(sftp, versions_dir)
 
             submissions = []
-            seen_ids = set()
-            for md in metadata_dirs:
-                try:
-                    for fname in sorted(sftp.listdir(md)):
-                        if not fname.endswith(".json"): continue
-                        try:
-                            with sftp.open(f"{md}/{fname}", "r") as f:
-                                data = json.loads(f.read().decode("utf-8"))
-                            tid = data.get("tracking_id") or data.get("id") or ""
-                            if tid and tid in seen_ids:
-                                continue
-                            if tid:
-                                seen_ids.add(tid)
-                            submissions.append(data)
-                        except Exception as e:
-                            _log_error(f"import read {md}/{fname}", e)
-                except FileNotFoundError:
-                    pass
+            try:
+                for fname in sorted(sftp.listdir(metadata_dir)):
+                    if not fname.endswith(".json"): continue
+                    try:
+                        with sftp.open(f"{metadata_dir}/{fname}", "r") as f:
+                            data = json.loads(f.read().decode("utf-8"))
+                        submissions.append(data)
+                    except Exception as e:
+                        _log_error(f"import read {fname}", e)
+            except FileNotFoundError:
+                pass
 
             df_art = read_articles()
             df_ver = read_versions()
@@ -1172,7 +1161,7 @@ def _refresh_bucket_url(api_url: str, dep_id: int, headers_json: dict) -> str:
 def publish_to_zenodo_idempotent(articulo_id, submission_data, pdf_bytes, volume=None, issue=None, publication_date=None,
                                  cover_bytes: bytes | None = None, cover_filename: str | None = None):
     """
-    Idempotente. Escrituras del JSON:
+    Idempotente. Escrituras del JSON (siempre en METADATA/):
       - write #1: tras crear el depósito (persiste dep_id).
       - write #2: al final (persiste published, doi, url).
     Si es libro y hay portada, sube también la portada al bucket de Zenodo.
@@ -1189,12 +1178,13 @@ def publish_to_zenodo_idempotent(articulo_id, submission_data, pdf_bytes, volume
         if issue is not None: submission_data["issue"] = issue
         if publication_date is not None:
             submission_data["published_at"] = publication_date
-            im = submission_data.get("issue_metadata") or {}
-            im["volume"] = submission_data.get("volume", im.get("volume"))
-            im["issue"] = submission_data.get("issue", im.get("issue"))
-            im["first_publication_date"] = publication_date
-            if im.get("volume") and im.get("issue"): im["label"] = f"Volume {im['volume']}, Issue {im['issue']}"
-            submission_data["issue_metadata"] = im
+            if not is_book:
+                im = submission_data.get("issue_metadata") or {}
+                im["volume"] = submission_data.get("volume", im.get("volume"))
+                im["issue"] = submission_data.get("issue", im.get("issue"))
+                im["first_publication_date"] = publication_date
+                if im.get("volume") and im.get("issue"): im["label"] = f"Volume {im['volume']}, Issue {im['issue']}"
+                submission_data["issue_metadata"] = im
 
         metadata = build_zenodo_metadata(submission_data)
         zen = submission_data.get("zenodo")
@@ -1300,27 +1290,26 @@ def _ext_from_cover_name(name: str) -> str:
     return ext if ext in {".jpg", ".jpeg", ".png", ".webp"} else ".jpg"
 
 
-def migrate_book_to_books_dir(articulo_id: str, submission: dict) -> tuple[bool, str]:
+def migrate_book_to_books_dir(articulo_id: str, submission: dict | None = None) -> tuple[bool, str]:
     """
     Hook idempotente tras publicación Zenodo OK de un libro.
-    - Construye JSON con esquema de books.py.
-    - Sube a BOOKS/metadata/<id>.json.
-    - Mueve/copia PDF a BOOKS/pdf/<id>.pdf.
-    - Mueve/copia portada a BOOKS/covers/<id>.<ext>.
+    - Lee METADATA/<id>.json como fuente (si submission es None).
+    - Sobrescribe BOOKS/metadata/<id>.json con esquema books.py.
+    - Sobrescribe BOOKS/pdf/<id>.pdf.
+    - Sobrescribe BOOKS/covers/<id>.<ext> si hay.
     - Marca migrated_to_books=true en METADATA/<id>.json.
     """
     try:
         with _SftpSession() as (transport, sftp):
             base = _revista_base()
 
-            # Si ya existe en BOOKS/metadata, idempotente: no duplicar
-            target_json = f"{base}/BOOKS/metadata/{articulo_id}.json"
-            already = False
-            try:
-                sftp.stat(target_json)
-                already = True
-            except IOError:
-                already = False
+            # Fuente: METADATA/<id>.json
+            if submission is None:
+                try:
+                    with sftp.open(f"{base}/METADATA/{articulo_id}.json", "r") as f:
+                        submission = json.loads(f.read().decode("utf-8"))
+                except FileNotFoundError:
+                    return False, f"METADATA/{articulo_id}.json not found."
 
             # Localizar PDF de la última versión
             versions = submission.get("versions", []) or []
@@ -1379,6 +1368,8 @@ def migrate_book_to_books_dir(articulo_id: str, submission: dict) -> tuple[bool,
                 "original_language": submission.get("original_language", ""),
                 "original_format": submission.get("original_format", ""),
                 "isbn": submission.get("isbn", ""),
+                "publisher": submission.get("publisher", ""),
+                "place": submission.get("place", ""),
                 "doi": (submission.get("zenodo") or {}).get("doi", ""),
                 "pdf": dest_pdf_name,
                 "cover": dest_cover_name,
@@ -1386,43 +1377,33 @@ def migrate_book_to_books_dir(articulo_id: str, submission: dict) -> tuple[bool,
                 "zenodo": submission.get("zenodo", {}),
             }
 
-            # 1) Subir JSON destino (si no existe, o sobrescribir si existe pero no publicado)
-            if not already:
-                with sftp.open(target_json, "w") as f:
-                    f.write(json.dumps(book_json, indent=2, ensure_ascii=False).encode("utf-8"))
-                try: sftp.chmod(target_json, 0o644)
-                except Exception: pass
+            # 1) SOBRESCRIBIR BOOKS/metadata/<id>.json
+            target_json = f"{base}/BOOKS/metadata/{articulo_id}.json"
+            with sftp.open(target_json, "w") as f:
+                f.write(json.dumps(book_json, indent=2, ensure_ascii=False).encode("utf-8"))
+            try: sftp.chmod(target_json, 0o644)
+            except Exception: pass
 
-            # 2) Copiar PDF a BOOKS/pdf/<id>.pdf
+            # 2) SOBRESCRIBIR BOOKS/pdf/<id>.pdf
             dest_pdf = f"{base}/BOOKS/pdf/{dest_pdf_name}"
-            try:
-                sftp.stat(dest_pdf)
-                pdf_exists = True
-            except IOError:
-                pdf_exists = False
-            if not pdf_exists:
-                with sftp.open(src_pdf, "rb") as src_f:
-                    data = src_f.read()
-                with sftp.open(dest_pdf, "wb") as dst_f:
-                    dst_f.write(data)
-                try: sftp.chmod(dest_pdf, 0o644)
-                except Exception: pass
+            with sftp.open(src_pdf, "rb") as src_f:
+                data = src_f.read()
+            with sftp.open(dest_pdf, "wb") as dst_f:
+                dst_f.write(data)
+            try: sftp.chmod(dest_pdf, 0o644)
+            except Exception: pass
 
-            # 3) Copiar portada a BOOKS/covers/<id>.<ext>
+            # 3) SOBRESCRIBIR portada si hay
             cover_done = False
             if src_cover and dest_cover_name:
                 dest_cover = f"{base}/BOOKS/covers/{dest_cover_name}"
-                try:
-                    sftp.stat(dest_cover)
-                    cover_done = True
-                except IOError:
-                    with sftp.open(src_cover, "rb") as src_f:
-                        cdata = src_f.read()
-                    with sftp.open(dest_cover, "wb") as dst_f:
-                        dst_f.write(cdata)
-                    try: sftp.chmod(dest_cover, 0o644)
-                    except Exception: pass
-                    cover_done = True
+                with sftp.open(src_cover, "rb") as src_f:
+                    cdata = src_f.read()
+                with sftp.open(dest_cover, "wb") as dst_f:
+                    dst_f.write(cdata)
+                try: sftp.chmod(dest_cover, 0o644)
+                except Exception: pass
+                cover_done = True
 
             # 4) Marcar migrated_to_books=true en METADATA/<id>.json
             meta_path = f"{base}/METADATA/{articulo_id}.json"
@@ -1440,11 +1421,12 @@ def migrate_book_to_books_dir(articulo_id: str, submission: dict) -> tuple[bool,
             except Exception as e:
                 _log_error("migrate mark original json", e)
 
-        append_log("BOOK-MIGRATE", articulo_id, f"json={'exists' if already else 'created'}, cover={'yes' if cover_done else 'no'}")
+        append_log("BOOK-MIGRATE", articulo_id, f"cover={'yes' if cover_done else 'no'}")
         return True, "Book migrated to BOOKS/"
     except Exception as e:
         _log_error(f"migrate_book_to_books_dir {articulo_id}", e)
         return False, str(e)
+
 
 # ============================================================
 # AVANCE AUTOMÁTICO / REVALIDACIÓN / BACKFILL
@@ -1890,7 +1872,6 @@ def tab_articles():
                                         pdf_bytes = _download_remote_bytes(pdf_name, "pdf") if pdf_name else None
                                         if not pdf_bytes: st.error("Cannot publish: PDF of the latest version not found.")
                                         else:
-                                            # Portada (solo libro)
                                             cover_bytes = None
                                             cover_filename = None
                                             if is_book:
@@ -1913,7 +1894,6 @@ def tab_articles():
                                                 sub["status"] = "published"
                                                 save_submission_json(aid, sub)
 
-                                                # Hook de migración para libros
                                                 if is_book:
                                                     mig_ok, mig_msg = migrate_book_to_books_dir(aid, sub)
                                                     if not mig_ok:
